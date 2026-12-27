@@ -1,0 +1,413 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Station Map</title>
+<style>
+ html,body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#15181e; }
+ canvas { display:block; cursor: grab; }
+ #tip { position:absolute; pointer-events:none; background:#0f1217ee; color:#e6e6e6; border:1px solid #3a4150;
+        border-radius:4px; padding:3px 6px; font:12px Segoe UI, sans-serif; display:none; }
+ #credit { position:absolute; right:4px; bottom:2px; color:#9aa0aa; font:10px Segoe UI, sans-serif; }
+</style></head>
+<body>
+<canvas id="c"></canvas><div id="tip"></div><div id="credit"></div>
+<script>
+var DATA = __DATA__;
+var cv = document.getElementById('c'), ctx = cv.getContext('2d'), tip = document.getElementById('tip');
+var W = 0, H = 0, dpr = window.devicePixelRatio || 1;
+var view = {lat: DATA.qth.lat, lon: DATA.qth.lon, z: DATA.has_location === false ? 4 : 8};   // z = web-mercator zoom
+var tiles = {}, tilesOk = 0, tilesFailed = 0, online = DATA.online !== false;
+var STYLE = DATA.style || 'osm';
+var LOCAL = (location.protocol === 'http:' || location.protocol === 'https:') && (location.hostname === '127.0.0.1' || location.hostname === 'localhost');
+var standIns = 0, pendingHere = 0, failedHere = 0;
+var stats = {draws: 0, pinDraws: 0, rays: 0, wedges: 0, lastError: ''};
+var tc = document.createElement('canvas'), tctx = tc.getContext('2d');
+var COLORS = {'Strong':'#3ddc84','Good':'#4aa3ff','Weak':'#ffc84a','Marginal':'#ff7a59',
+              'Heard previously':'#b58cff','Unheard nearby':'#6b7280',
+              'Confirmed':'#3ddc84','Candidate':'#4aa3ff','Ruled out':'#4b5058'};
+var fitSeen = 0;
+
+function lon2x(lon, z){ return (lon + 180) / 360 * 256 * Math.pow(2, z); }
+function lat2y(lat, z){ var r = Math.max(-85, Math.min(85, lat)) * Math.PI / 180;
+  return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 256 * Math.pow(2, z); }
+function x2lon(x, z){ return x / (256 * Math.pow(2, z)) * 360 - 180; }
+function y2lat(y, z){ var n = Math.PI - 2 * Math.PI * y / (256 * Math.pow(2, z));
+  return 180 / Math.PI * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))); }
+function proj(lat, lon){ return [lon2x(lon, view.z) - lon2x(view.lon, view.z) + W / 2,
+                                lat2y(lat, view.z) - lat2y(view.lat, view.z) + H / 2]; }
+function unproj(px, py){ return [y2lat(py - H / 2 + lat2y(view.lat, view.z), view.z),
+                                x2lon(px - W / 2 + lon2x(view.lon, view.z), view.z)]; }
+function kmPerPx(){ return 156543.03392 * Math.cos(view.lat * Math.PI / 180) / Math.pow(2, view.z) / 1000; }
+
+function resize(){ W = window.innerWidth; H = window.innerHeight; cv.width = W * dpr; cv.height = H * dpr;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px'; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); draw(); }
+window.addEventListener('resize', resize);
+
+function tile(z, x, y){
+  var n = Math.pow(2, z); if (y < 0 || y >= n) return null;
+  x = ((x % n) + n) % n;
+  var k = z + '/' + x + '/' + y;
+  if (tiles[k]) return tiles[k];
+  var img = new Image(); // no crossOrigin: tiles are served same-origin by the local tile server
+  img.onload = function(){ tiles[k].ok = true; tilesOk++; draw(); };
+  img.onerror = function(){ tiles[k].bad = true; tilesFailed++; draw(); };
+  tiles[k] = {img: img, ok: false, bad: false};
+  img.src = '/tiles/' + STYLE + '/' + z + '/' + x + '/' + y + '.png';
+  return tiles[k];
+}
+
+function paintTile(img, dx, dy, size){
+  if (STYLE === 'dark' || STYLE === 'satellite') { ctx.drawImage(img, dx, dy, size + 0.5, size + 0.5); }
+  else {
+    tc.width = 256; tc.height = 256;
+    tctx.filter = 'invert(1) hue-rotate(180deg) brightness(0.92) contrast(1.05) saturate(0.75)';
+    tctx.drawImage(img, 0, 0, 256, 256);
+    tctx.filter = 'none';
+    ctx.drawImage(tc, dx, dy, size + 0.5, size + 0.5);
+  }
+}
+
+// v3.8.0: when a tile is still loading, draw the best already-loaded ancestor
+// (lower zoom, scaled up) or loaded children so the map never blanks while zooming/panning.
+function drawStandIn(z, x, y, dx, dy, size){
+  for (var up = 1; up <= 6 && z - up >= 0; up++){
+    var pz = z - up, f = Math.pow(2, up);
+    var px = Math.floor(x / f), py = Math.floor(y / f);
+    var t = tiles[pz + '/' + px + '/' + py];
+    if (t && t.ok){
+      var sx = (x - px * f) * 256 / f, sy = (y - py * f) * 256 / f, ss = 256 / f;
+      ctx.save();
+      ctx.beginPath(); ctx.rect(dx, dy, size + 0.5, size + 0.5); ctx.clip();
+      // draw the ancestor scaled so its sub-rectangle covers this tile
+      var sc = size / ss;
+      paintTileRegion(t.img, sx, sy, ss, dx, dy, size);
+      ctx.restore();
+      return true;
+    }
+  }
+  var kids = 0;
+  for (var i = 0; i < 4; i++){
+    var kx = x * 2 + (i % 2), ky = y * 2 + Math.floor(i / 2);
+    var c = tiles[(z + 1) + '/' + kx + '/' + ky];
+    if (c && c.ok){ paintTile(c.img, dx + (i % 2) * size / 2, dy + Math.floor(i / 2) * size / 2, size / 2); kids++; }
+  }
+  return kids > 0;
+}
+
+function paintTileRegion(img, sx, sy, ss, dx, dy, size){
+  if (STYLE === 'dark' || STYLE === 'satellite') { ctx.drawImage(img, sx, sy, ss, ss, dx, dy, size + 0.5, size + 0.5); }
+  else {
+    tc.width = 256; tc.height = 256;
+    tctx.filter = 'invert(1) hue-rotate(180deg) brightness(0.92) contrast(1.05) saturate(0.75)';
+    tctx.drawImage(img, 0, 0, 256, 256);
+    tctx.filter = 'none';
+    ctx.drawImage(tc, sx, sy, ss, ss, dx, dy, size + 0.5, size + 0.5);
+  }
+}
+
+var MAX_NATIVE = {dark: 16, osm: 19, voyager: 19, satellite: 18};
+function drawTiles(){
+  var z = Math.min(Math.round(view.z), MAX_NATIVE[STYLE] || 19), scale = Math.pow(2, view.z - z);
+  var cx = lon2x(view.lon, z), cy = lat2y(view.lat, z);
+  var size = 256 * scale;
+  var x0 = Math.floor((cx - W / 2 / scale) / 256), x1 = Math.floor((cx + W / 2 / scale) / 256);
+  var y0 = Math.floor((cy - H / 2 / scale) / 256), y1 = Math.floor((cy + H / 2 / scale) / 256);
+  var drawn = 0;
+  standIns = 0; pendingHere = 0; failedHere = 0;
+  for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++){
+    var t = tile(z, x, y);
+    var dx = (x * 256 - cx) * scale + W / 2, dy = (y * 256 - cy) * scale + H / 2;
+    if (t && t.ok){
+      paintTile(t.img, dx, dy, size);
+      drawn++;
+    } else if (drawStandIn(z, x, y, dx, dy, size)) {
+      standIns++;
+    } else if (t && t.bad) {
+      failedHere++;
+    } else {
+      pendingHere++;
+    }
+  }
+  return drawn;
+}
+
+function destPoint(lat, lon, brg, km){
+  var R = 6371.0088, d = km / R, b = brg * Math.PI / 180, p1 = lat * Math.PI / 180, l1 = lon * Math.PI / 180;
+  var p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b));
+  var l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2));
+  return [p2 * 180 / Math.PI, l2 * 180 / Math.PI];
+}
+
+function offlineGrid(){
+  ctx.fillStyle = '#15181e'; ctx.fillRect(0, 0, W, H);
+  var q = proj(DATA.qth.lat, DATA.qth.lon), kpp = kmPerPx();
+  ctx.strokeStyle = '#222833'; ctx.lineWidth = 1;
+  for (var a = 0; a < 360; a += 30){
+    var p = destPoint(DATA.qth.lat, DATA.qth.lon, a, 2000), s = proj(p[0], p[1]);
+    ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.lineTo(s[0], s[1]); ctx.stroke();
+  }
+}
+
+function haloText(text, x, y, font){
+  ctx.font = font;
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.lineWidth = 3.5;
+  ctx.strokeText(text, x, y);
+  ctx.fillStyle = '#e8fbff';
+  ctx.fillText(text, x, y);
+  ctx.lineWidth = 1;
+}
+
+function rangeRings(){
+  var q = proj(DATA.qth.lat, DATA.qth.lon), kpp = kmPerPx();
+  var steps = [10, 25, 50, 100, 150, 200, 300, 500, 1000, 1500, 2000];
+  ctx.font = '11px Segoe UI, sans-serif';
+  steps.forEach(function(mi){
+    var r = mi * 1.609344 / kpp; if (r < 18 || r > Math.max(W, H) * 1.5) return;
+    // v3.8.0: high-contrast rings (dark halo under a soft ice-cyan stroke).
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.arc(q[0], q[1], r, 0, 2 * Math.PI);
+    ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.strokeStyle = 'rgba(190,240,255,0.9)'; ctx.lineWidth = 1.4; ctx.stroke();
+    ctx.setLineDash([]); ctx.lineWidth = 1;
+    haloText(mi + ' mi', q[0] + 4, q[1] - r - 4, '11px Segoe UI, sans-serif');
+  });
+  [['N',0],['E',90],['S',180],['W',270]].forEach(function(c){
+    var p = destPoint(DATA.qth.lat, DATA.qth.lon, c[1], Math.min(W, H) * 0.45 * kpp), s = proj(p[0], p[1]);
+    haloText(c[0], s[0] - 4, s[1] + 4, 'bold 13px Segoe UI, sans-serif');
+  });
+}
+
+function drawOverlay(){
+  var pr = DATA.propagation; if (!pr || !DATA.layers.overlay) return;
+  var q = proj(DATA.qth.lat, DATA.qth.lon), kpp = kmPerPx();
+  var n = pr.sectors.length, span = 360 / n;
+  var maxAll = 1; pr.sectors.forEach(function(s){ maxAll = Math.max(maxAll, s.max_distance_km); });
+  pr.sectors.forEach(function(s, i){
+    var reach = s.heard ? s.max_distance_km : 0;
+    var a0 = (s.center_deg - span / 2 - 90) * Math.PI / 180, a1 = (s.center_deg + span / 2 - 90) * Math.PI / 180;
+    if (reach > 0){
+      var r = reach / kpp;
+      ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.arc(q[0], q[1], r, a0, a1); ctx.closePath();
+      var alpha = 0.12 + 0.25 * Math.min(1, (s.avg_snr_db || 0) / 40);
+      ctx.fillStyle = 'rgba(47,183,255,' + alpha.toFixed(3) + ')'; ctx.fill(); stats.wedges++;
+      ctx.strokeStyle = 'rgba(47,183,255,0.5)'; ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.arc(q[0], q[1], 28, a0, a1); ctx.closePath();
+      ctx.fillStyle = 'rgba(255,122,89,0.10)'; ctx.fill();
+    }
+  });
+}
+
+// v3.8.3: small-loop pattern. Peak in the plane of the loop, nulls broadside to it.
+function drawLoop(){
+  var L = DATA.loop; if (!L || !L.enabled || !DATA.has_location) return;
+  var q = proj(DATA.qth.lat, DATA.qth.lon), R = Math.max(60, Math.min(W, H) * 0.3), a = L.angle * Math.PI / 180;
+  function pt(ang, r){ return [q[0] + Math.sin(ang) * r, q[1] - Math.cos(ang) * r]; }
+  function line(ang, color, dash){
+    var p = pt(ang, R * 1.15), n = pt(ang + Math.PI, R * 1.15);
+    ctx.setLineDash(dash);
+    ctx.beginPath(); ctx.moveTo(n[0], n[1]); ctx.lineTo(p[0], p[1]);
+    ctx.strokeStyle = 'rgba(0,0,0,0.7)'; ctx.lineWidth = 5; ctx.stroke();
+    ctx.strokeStyle = color; ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.setLineDash([]); ctx.lineWidth = 1;
+    return [p, n];
+  }
+  ctx.beginPath();
+  for (var d = 0; d <= 360; d += 3){
+    var t = d * Math.PI / 180, p = pt(t, R * Math.abs(Math.cos(t - a)));
+    if (d === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]);
+  }
+  ctx.fillStyle = 'rgba(39,224,190,0.16)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(39,224,190,0.95)'; ctx.lineWidth = 1.5; ctx.stroke(); ctx.lineWidth = 1;
+  var peak = line(a, '#27e0a0', []), nul = line(a + Math.PI / 2, '#ff8a5a', [8, 6]);
+  peak.forEach(function(p){ haloText('Peak', p[0] - 14, p[1] + 4, 'bold 12px Segoe UI, sans-serif'); });
+  nul.forEach(function(p){ haloText('Null', p[0] - 12, p[1] + 4, 'bold 12px Segoe UI, sans-serif'); });
+  stats.loop = {angle: L.angle, nullAngle: (L.angle + 90) % 180, x: q[0], y: q[1], r: R};
+}
+
+function wideView(){ return DATA.view === 'hunt' || DATA.view === 'history'; }
+// Great-circle path from home to (lat, lon).
+function greatCircle(lat, lon){
+  var R = 6371.0088, rad = Math.PI / 180, p1 = DATA.qth.lat * rad, p2 = lat * rad, dl = (lon - DATA.qth.lon) * rad;
+  var brg = Math.atan2(Math.sin(dl) * Math.cos(p2), Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl)) / rad;
+  var km = 2 * R * Math.asin(Math.min(1, Math.sqrt(Math.pow(Math.sin((p2 - p1) / 2), 2) + Math.cos(p1) * Math.cos(p2) * Math.pow(Math.sin(dl / 2), 2))));
+  var pts = [], n = Math.max(2, Math.ceil(km / 100));
+  for (var i = 0; i <= n; i++) pts.push(destPoint(DATA.qth.lat, DATA.qth.lon, brg, km * i / n));
+  return pts;
+}
+function offLoop(lat, lon){
+  var p = greatCircle(lat, lon)[1], rad = Math.PI / 180;
+  var b = Math.atan2((p[1] - DATA.qth.lon) * Math.cos(DATA.qth.lat * rad), p[0] - DATA.qth.lat) / rad;
+  var d = (((b - DATA.loop.angle) % 180) + 180) % 180;
+  return Math.min(d, 180 - d);
+}
+function fitView(){
+  var lats = [DATA.qth.lat], lons = [DATA.qth.lon];
+  DATA.stations.forEach(function(s){ if (s.lat !== null){ lats.push(s.lat); lons.push(s.lon); } });
+  var a = Math.min.apply(null, lats), b = Math.max.apply(null, lats), c = Math.min.apply(null, lons), d = Math.max.apply(null, lons);
+  var z = 10;
+  while (z > 2 && (lon2x(d, z) - lon2x(c, z) > W * 0.85 || lat2y(a, z) - lat2y(b, z) > H * 0.85)) z -= 0.5;
+  view.z = z; view.lon = (c + d) / 2; view.lat = y2lat((lat2y(a, z) + lat2y(b, z)) / 2, z);
+}
+function drawWideRays(){
+  DATA.stations.forEach(function(s){
+    if (s.lat === null || s.status === 'Ruled out') return;
+    var color = COLORS[s.status] || '#fff';
+    if (DATA.view === 'hunt' && s.status !== 'Confirmed' && DATA.loop && DATA.loop.enabled){
+      var off = offLoop(s.lat, s.lon);
+      color = off <= 30 ? '#27e0a0' : (off >= 60 ? '#ff8a5a' : '#4aa3ff');
+    }
+    ctx.strokeStyle = color; ctx.globalAlpha = 0.75; ctx.lineWidth = (s.id === DATA.selected) ? 3 : 1.5;
+    ctx.beginPath();
+    greatCircle(s.lat, s.lon).forEach(function(g, i){ var p = proj(g[0], g[1]); if (i) ctx.lineTo(p[0], p[1]); else ctx.moveTo(p[0], p[1]); });
+    ctx.stroke(); ctx.globalAlpha = 1; ctx.lineWidth = 1; stats.rays++;
+  });
+}
+
+function drawRays(){
+  if (wideView()){ drawWideRays(); return; }
+  if (!DATA.layers.rays) return;
+  var q = proj(DATA.qth.lat, DATA.qth.lon);
+  DATA.stations.forEach(function(s){
+    if (!s.heard || s.lat === null) return;
+    var p = proj(s.lat, s.lon);
+    ctx.strokeStyle = COLORS[s.status] || '#fff'; ctx.globalAlpha = 0.75;
+    ctx.lineWidth = s.status === 'Strong' ? 2.5 : 1.5;
+    if (s.dx) ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.lineTo(p[0], p[1]); ctx.stroke();
+    ctx.setLineDash([]); ctx.globalAlpha = 1; stats.rays++;
+  });
+}
+
+var pins = [];
+function visible(s){
+  if (s.lat === null) return false;
+  if (wideView()) return true;
+  if (s.heard) return DATA.layers.heard;
+  return DATA.layers.known;
+}
+function drawPins(){
+  pins = [];
+  DATA.stations.forEach(function(s){
+    if (!visible(s)) return;
+    var p = proj(s.lat, s.lon); if (p[0] < -20 || p[1] < -20 || p[0] > W + 20 || p[1] > H + 20) return;
+    var r = s.heard || wideView() ? 7 : 4;
+    ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 2 * Math.PI);
+    ctx.fillStyle = COLORS[s.status] || '#6b7280';
+    ctx.globalAlpha = s.status === 'Ruled out' ? 0.35 : (s.heard || wideView() ? 1 : 0.7); ctx.fill(); ctx.globalAlpha = 1;
+    ctx.lineWidth = (s.id === DATA.selected) ? 3 : 1; ctx.strokeStyle = (s.id === DATA.selected) ? '#ffffff' : '#0b0d11'; ctx.stroke();
+    if (s.dx){ ctx.strokeStyle = '#ff5cf0'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(p[0], p[1], r + 3, 0, 2 * Math.PI); ctx.stroke(); }
+    if (s.heard || (wideView() && s.status !== 'Ruled out') || s.id === DATA.selected){
+      ctx.font = '11px Segoe UI, sans-serif'; ctx.fillStyle = '#e6e6e6';
+      ctx.fillText((s.label || s.callsign || '') + ' ' + s.freq_label, p[0] + r + 3, p[1] + 4);
+    }
+    pins.push({s: s, x: p[0], y: p[1], r: r + 3}); stats.pinDraws++;
+  });
+  var q = pinDrag || proj(DATA.qth.lat, DATA.qth.lon);
+  ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#ff3b3b'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(q[0], q[1] - 10); ctx.lineTo(q[0] + 7, q[1] + 6); ctx.lineTo(q[0] - 7, q[1] + 6); ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  var heardCount = DATA.stations.filter(function(s){ return s.heard; }).length;
+  if (!wideView() && !DATA.set_location_mode && DATA.has_location && heardCount === 0 && !DATA.layers.known){
+    ctx.font = 'bold 13px Segoe UI, sans-serif'; ctx.fillStyle = 'rgba(230,230,230,0.9)';
+    var msg = DATA.has_scan ? 'No stations from this scan could be placed on the map'
+                            : 'No scan selected: click Quick or Deep to scan, or pick a saved scan in the Scan list';
+    ctx.fillText(msg, 10, 20);
+  }
+  if (DATA.set_location_mode){
+    haloText('Click the map (or drag the home pin) to set your exact location. Scroll to zoom in.', 10, 20,
+             'bold 13px Segoe UI, sans-serif');
+  }
+}
+
+function draw(){
+  stats.draws++;
+  try { drawAll(); } catch (e) { stats.lastError = String(e && e.stack || e); }
+}
+function drawAll(){
+  stats.rays = 0; stats.wedges = 0; stats.pinDraws = 0;
+  ctx.fillStyle = '#15181e'; ctx.fillRect(0, 0, W, H);
+  var drawn = 0;
+  if (online && LOCAL) drawn = drawTiles();
+  // Only fall back to the offline grid when tiles really failed (or tiles are off),
+  // never just because new tiles are still loading.
+  var shown = drawn + (typeof standIns === 'number' ? standIns : 0);
+  var offline = !online || (shown === 0 && (typeof failedHere === 'number' ? failedHere : 0) > 0
+                            && (typeof pendingHere === 'number' ? pendingHere : 0) === 0);
+  if (offline) offlineGrid();
+  stats.standIns = standIns; stats.offline = offline;
+  document.getElementById('credit').textContent = offline ? 'Offline map: range rings in miles (map tiles unavailable)' :
+    (STYLE === 'satellite' ? 'Imagery: Esri, Maxar, Earthstar Geographics' : STYLE === 'osm' ? '(c) OpenStreetMap contributors' :
+    STYLE === 'dark' ? 'Esri, HERE, Garmin, (c) OpenStreetMap contributors' : '(c) OpenStreetMap contributors, (c) CARTO');
+  stats.loop = null;
+  rangeRings(); drawOverlay(); drawRays(); drawLoop(); drawPins();
+}
+
+function send(msg){ document.title = msg + '|' + Date.now() + '|' + Math.random(); }
+
+var drag = null, moved = false, pinDrag = null, dragPin = false;
+function onHome(x, y){ var q = proj(DATA.qth.lat, DATA.qth.lon); return Math.abs(x - q[0]) <= 12 && Math.abs(y - q[1]) <= 14; }
+cv.addEventListener('mousedown', function(e){ if (e.button !== 0) return; dragPin = !!(DATA.set_location_mode && DATA.has_location && onHome(e.clientX, e.clientY)); drag = {x: e.clientX, y: e.clientY, lon: view.lon, lat: view.lat}; moved = false; });
+window.addEventListener('mousemove', function(e){
+  if (drag){
+    var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+    if (dragPin){ pinDrag = [e.clientX, e.clientY]; draw(); return; }
+    view.lon = x2lon(lon2x(drag.lon, view.z) - dx, view.z);
+    view.lat = y2lat(lat2y(drag.lat, view.z) - dy, view.z);
+    draw(); return;
+  }
+  var hit = hitTest(e.clientX, e.clientY);
+  if (hit){ tip.style.display = 'block'; tip.style.left = (e.clientX + 12) + 'px'; tip.style.top = (e.clientY + 12) + 'px';
+    tip.textContent = (hit.callsign || '?') + ' ' + hit.freq_unit + ' - ' + hit.status +
+      (hit.bearing_label ? ' · ' + hit.bearing_label : '') +
+      (hit.distance_mi !== null && hit.distance_mi !== undefined ? ' · ' + hit.distance_mi + ' mi' : ''); }
+  else tip.style.display = 'none';
+});
+window.addEventListener('mouseup', function(e){
+  if (!drag) return; drag = null;
+  var wasPin = dragPin; dragPin = false; pinDrag = null;
+  if (moved && !wasPin) return;
+  if (wasPin && !moved) return;
+  if (DATA.set_location_mode){ var ll = unproj(e.clientX, e.clientY); send('setloc:' + ll[0].toFixed(5) + ',' + ll[1].toFixed(5)); return; }
+  var hit = hitTest(e.clientX, e.clientY);
+  if (hit) send('pin:' + hit.id);
+});
+cv.addEventListener('contextmenu', function(e){
+  e.preventDefault();
+  var hit = hitTest(e.clientX, e.clientY);
+  if (hit) send('menu:' + hit.id);
+});
+cv.addEventListener('wheel', function(e){
+  e.preventDefault();
+  var before = unproj(e.clientX, e.clientY);
+  view.z = Math.max(2, Math.min(19, view.z + (e.deltaY < 0 ? 0.5 : -0.5)));
+  var after = unproj(e.clientX, e.clientY);
+  view.lon += before[1] - after[1]; view.lat += before[0] - after[0];
+  draw();
+}, {passive: false});
+
+function hitTest(x, y){
+  for (var i = pins.length - 1; i >= 0; i--){ var p = pins[i];
+    if ((p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) <= p.r * p.r) return p.s; }
+  return null;
+}
+
+function setData(d){ var recenter = d.qth.lat !== DATA.qth.lat || d.qth.lon !== DATA.qth.lon;
+  if ((d.style || 'osm') !== STYLE){ STYLE = d.style || 'osm'; tiles = {}; tilesOk = 0; tilesFailed = 0; }
+  var wasOnline = online; DATA = d; online = d.online !== false;
+  if (online && !wasOnline){ tiles = {}; tilesOk = 0; tilesFailed = 0; }
+  if (recenter){ view.lat = d.qth.lat; view.lon = d.qth.lon; }
+  if (d.fit !== undefined && d.fit !== fitSeen){ fitSeen = d.fit; if (wideView()) fitView(); else { centerQth(); view.z = 8; } }
+  draw();
+  if (window.requestAnimationFrame) requestAnimationFrame(draw);
+  setTimeout(draw, 250); setTimeout(draw, 1000);
+}
+function debugState(){ return JSON.stringify({n: DATA.stations.length, pins: pins.length, pinDraws: stats.pinDraws,
+  rays: stats.rays, wedges: stats.wedges, tilesOk: tilesOk, failed: tilesFailed, draws: stats.draws,
+  lastError: stats.lastError, W: W, H: H, view: view, local: LOCAL, style: STYLE,
+  credit: document.getElementById('credit').textContent}); }
+function focusStation(id){ DATA.selected = id;
+  DATA.stations.forEach(function(s){ if (s.id === id && s.lat !== null){ view.lat = s.lat; view.lon = s.lon; } }); draw(); }
+function centerQth(){ view.lat = DATA.qth.lat; view.lon = DATA.qth.lon; draw(); }
+resize();
+</script></body></html>

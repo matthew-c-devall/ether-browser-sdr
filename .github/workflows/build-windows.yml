@@ -1,0 +1,103 @@
+name: Build Windows installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read app version
+        id: version
+        shell: pwsh
+        run: |
+          $v = (python -c "from version import __version__; print(__version__)").Trim()
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "App version: $v"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Check syntax
+        shell: pwsh
+        run: python -m compileall -q main.py browser.py version.py rf_router.py platform_fixes.py modules
+
+      - name: Build EtherBrowser with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean ether_browser.spec
+          if (-not (Test-Path "dist\EtherBrowser\EtherBrowser.exe")) { throw "PyInstaller did not produce dist\EtherBrowser\EtherBrowser.exe" }
+          $dll = Get-ChildItem -Path dist -Recurse -Include rtlsdr.dll,librtlsdr.dll -ErrorAction SilentlyContinue
+          if ($dll) { throw "rtlsdr.dll must not be bundled" }
+
+      - name: Smoke test the built app (Simulated RF, offscreen)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          RADIO_BROWSER_SOURCE: sim
+        run: |
+          $p = Start-Process -FilePath "dist\EtherBrowser\EtherBrowser.exe" -ArgumentList "--quit-after", "8" -PassThru
+          if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw "EtherBrowser.exe did not exit after --quit-after 8" }
+          "Exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "EtherBrowser.exe exited with $($p.ExitCode)" }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Compile installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = (Get-Command iscc -ErrorAction Stop).Source }
+          & $iscc "installer\ether-browser.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with $LASTEXITCODE" }
+          $setup = "installer\Output\EtherBrowser-Setup-${{ steps.version.outputs.version }}.exe"
+          if (-not (Test-Path $setup)) { throw "Missing $setup" }
+          Get-Item $setup | Select-Object Name, Length
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EtherBrowser-Setup-${{ steps.version.outputs.version }}
+          path: installer/Output/EtherBrowser-Setup-${{ steps.version.outputs.version }}.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Ether Browser ${{ github.ref_name }}
+          files: installer/Output/EtherBrowser-Setup-${{ steps.version.outputs.version }}.exe
+          fail_on_unmatched_files: true
+          body: |
+            Ether Browser ${{ steps.version.outputs.version }} - free Windows SDR radio for RTL-SDR dongles.
+
+            Download `EtherBrowser-Setup-${{ steps.version.outputs.version }}.exe` and run it.
+
+            - Tune FM and AM by typing an address such as `rf.fm.97.9` or `rf.am.1090`.
+            - Station Map and Hunt Mode match scan hits to FCC stations with distance and bearings.
+            - Simulated RF (Demo) mode lets you explore without a dongle (no audio in demo mode).
+            - Live reception needs an RTL-SDR Blog V3/V4, the WinUSB driver via Zadig, and a user-supplied `rtlsdr.dll` (not bundled).
+
+            Homepage: https://discussionsnetwork.co/ether-browser.html
+
+            MIT License. Ether Browser is a radio app for RTL-SDR receivers and is not related to Ethereum or cryptocurrency.

@@ -1,0 +1,42 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# RTL-SDR driver library (GPL, supplied by the user, never committed or bundled)
+drivers/
+*.dll
+
+# App data written while running
+recordings/
+scans/
+history/
+map_cache/
+*.cu8
+!tests/fixtures/*.cu8
+*.wav
+
+# Build outputs (publish the installer through GitHub Releases)
+build/
+dist/
+installer/Output/
+*.exe
+*.zip
+
+# Logs, scratch, OS and editor files
+*.log
+*.tmp
+*.bak
+*.orig
+*.swp
+~*
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.env
+.env.*

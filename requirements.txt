@@ -1,0 +1,2 @@
+PySide6>=6.7.0
+numpy>=2.0.0  # DSP / FM demodulator and the waterfall

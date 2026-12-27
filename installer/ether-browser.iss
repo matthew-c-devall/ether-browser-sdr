@@ -1,0 +1,69 @@
+; Ether Browser - Windows installer (Inno Setup 6)
+; Build after PyInstaller:  iscc installer\ether-browser.iss
+; Output: installer\Output\EtherBrowser-Setup-<version>.exe
+
+#define AppName "Ether Browser"
+#define AppVersion "3.8.6"
+#define AppPublisher "Matthew Devall"
+#define AppUrl "https://discussionsnetwork.co/ether-browser.html"
+#define SourceUrl "https://github.com/matthew-c-devall/ether-browser-sdr"
+
+[Setup]
+AppId={{3B7C1E52-8A4D-4F0E-9C61-2D5E7A9B4E38}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher={#AppPublisher}
+AppPublisherURL={#AppUrl}
+AppSupportURL={#SourceUrl}
+AppUpdatesURL={#SourceUrl}/releases
+VersionInfoVersion={#AppVersion}.0
+VersionInfoDescription={#AppName} setup
+VersionInfoProductName={#AppName}
+DefaultDirName={autopf}\{#AppName}
+DisableProgramGroupPage=yes
+DisableDirPage=no
+; Install for the current user by default (no administrator needed); the dialog lets
+; the user choose an all-users install instead.
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir=Output
+OutputBaseFilename=EtherBrowser-Setup-{#AppVersion}
+UninstallDisplayName={#AppName}
+LicenseFile=..\LICENSE
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+ShowLanguageDialog=no
+CloseApplications=no
+UsedUserAreasWarning=no
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+; Both are UNCHECKED by default: nothing is added unless you tick it.
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: "startmenu"; Description: "Add to Start menu"; Flags: unchecked
+
+[Files]
+; PyInstaller onedir output (dist\EtherBrowser). rtlsdr.dll is not included.
+Source: "..\dist\EtherBrowser\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Dirs]
+; Where the user places the RTL-SDR Blog rtlsdr.dll for live reception.
+Name: "{app}\drivers"
+
+[Icons]
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\EtherBrowser.exe"; WorkingDir: "{app}"; Comment: "Ether Browser - RTL-SDR FM/AM radio"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\EtherBrowser.exe"; WorkingDir: "{app}"; Comment: "Ether Browser - RTL-SDR FM/AM radio"; Tasks: startmenu
+
+[Run]
+Filename: "{app}\EtherBrowser.exe"; WorkingDir: "{app}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[Messages]
+FinishedLabel=Setup has finished installing [name] on your computer.%n%nSimulated RF (Demo) mode works right away, with no hardware. For live FM and AM reception you need an RTL-SDR dongle, the WinUSB driver installed with Zadig, and rtlsdr.dll from the RTL-SDR Blog driver release copied into the drivers folder in the install folder. rtlsdr.dll is not included.
