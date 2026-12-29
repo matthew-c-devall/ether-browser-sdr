@@ -27,7 +27,7 @@ License: [MIT](LICENSE). Copyright (c) 2026 Discussions LLC.
 
 ## Install on Windows
 
-1. Download `EtherBrowser-Setup-3.10.0.exe` from the
+1. Download `EtherBrowser-Setup-3.11.0.exe` from the
    [releases page](https://github.com/matthew-c-devall/ether-browser-sdr/releases)
    and run it. It installs for your user account by default (no administrator needed);
    you can choose an all-users install in the setup wizard.
@@ -58,6 +58,17 @@ Type an `rf.` address into the address bar to tune:
 
 Anything that doesn't start with `rf.` is treated as a website
 (`example.com` becomes `https://example.com`) or, if it has spaces or no dot, as a search.
+
+## v3.11.0
+
+Test version. FT8 receive only: there is no transmit code in this build. FT8 receive has not been tested on real signals in the app yet.
+
+* **FT8 receive:** `rf.ft8.<MHz> `opens an FT8 receive tab, for example `rf.ft8.14.074`. It receives USB at the dial frequency. Band buttons: 160 m 1.840, 80 m 3.573, 60 m 5.357, 40 m 7.074, 30 m 10.136, 20 m 14.074, 17 m 18.100, 15 m 21.074, 12 m 24.915, 10 m 28.074 and 6 m 50.313 MHz. The SSB tab has an FT8 button that opens the nearest FT8 dial.
+* **Decoding:** each 15-second UTC slot is decoded in the background, so listening audio and the window keep running. The decoder audio is taken before the listening audio settings, so volume, filters and noise reduction do not change decoding.
+* **Message list:** time (UTC or local), decoder score (not the FT8 SNR), time offset, audio frequency and message. CQ calls are highlighted. CQ only, Clear, a slot countdown and the number of decodes in the last slot are shown. Select a message to see a short explanation.
+* **Map:** stations that sent a 4-character grid square are plotted at the centre of that square. Distances are approximate, in miles with km in brackets.
+* **Log:** decodes are saved to a local log only if you tick "Save decodes to a log".
+* **Decoder:** based on ft8_lib by Karlis Goba (MIT licence), included in `third_party/ft8_lib `with its licence. The Windows library is `modules/ft8/ebft8.dll`.
 
 ## v3.10.0
 
