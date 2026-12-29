@@ -4,7 +4,7 @@
 
 #define AppName "Ether Browser"
 #define AppVersion "3.8.6"
-#define AppPublisher "Matthew Devall"
+#define AppPublisher "Discussions LLC"
 #define AppUrl "https://discussionsnetwork.co/ether-browser.html"
 #define SourceUrl "https://github.com/matthew-c-devall/ether-browser-sdr"
 

@@ -23,7 +23,7 @@ The name comes from "ether", the spelling Nikola Tesla used for the medium that 
 radio pioneers imagined carrying signals through the air. Ether Browser is a radio app
 for RTL-SDR receivers. It is not related to Ethereum or cryptocurrency.
 
-License: [MIT](LICENSE). Copyright (c) 2026 Matthew Devall.
+License: [MIT](LICENSE). Copyright (c) 2026 Discussions LLC.
 
 ## Install on Windows
 
