@@ -89,15 +89,17 @@ jobs:
           files: installer/Output/EtherBrowser-Setup-${{ steps.version.outputs.version }}.exe
           fail_on_unmatched_files: true
           body: |
-            Ether Browser ${{ steps.version.outputs.version }} - free Windows SDR radio for RTL-SDR dongles.
+            Ether Browser ${{ steps.version.outputs.version }} - free Windows SDR radio.
 
-            Download `EtherBrowser-Setup-${{ steps.version.outputs.version }}.exe` and run it.
+            Download `EtherBrowser-Setup-${{ steps.version.outputs.version }}.exe` and run it. The installer is not code-signed, so Windows may show a warning.
 
+            - New SDR Setup screen: on first start it checks for your dongle and its driver file, and can download the official RTL-SDR Blog `rtlsdr.dll` for you if you agree. It is not bundled in the installer.
+            - Live reception with an RTL-SDR Blog V3/V4 also needs the WinUSB driver, installed once with Zadig. SDR Setup shows the steps.
+            - Experimental support for Airspy R2/Mini, Airspy HF+, HackRF One and SDRplay. These have not been tried on real hardware yet, so some things may not work.
             - Tune FM and AM by typing an address such as `rf.fm.97.9` or `rf.am.1090`.
             - Station Map and Hunt Mode match scan hits to FCC stations with distance and bearings.
             - Simulated RF (Demo) mode lets you explore without a dongle (no audio in demo mode).
-            - Live reception needs an RTL-SDR Blog V3/V4, the WinUSB driver via Zadig, and a user-supplied `rtlsdr.dll` (not bundled).
 
             Homepage: https://discussionsnetwork.co/ether-browser.html
 
-            MIT License. Ether Browser is a radio app for RTL-SDR receivers and is not related to Ethereum or cryptocurrency.
+            MIT License. Ether Browser is a radio app for SDR receivers and is not related to Ethereum or cryptocurrency.
