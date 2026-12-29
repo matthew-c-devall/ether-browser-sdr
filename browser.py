@@ -62,6 +62,7 @@ WELCOME_HTML = """
  <ol>
   <li><code>rf.fm.97.9</code> &mdash; Commercial FM</li>
   <li><code>rf.am.1090</code> &mdash; Commercial AM</li>
+  <li><code>rf.ssb.14.250</code>: Shortwave SSB, ham voice, 1.8 to 30 MHz (receive-only, test version)</li>
   <li><code>rf.wx.162.550</code> &mdash; NOAA Weather Radio</li>
   <li><code>rf.rpt.146.880?offset=-0.6&amp;tone=103.5</code> &mdash; Repeater</li>
   <li><code>rf.aprs.144.390</code> &mdash; APRS</li>

@@ -107,6 +107,8 @@ def freq_key(mode: str, freq_mhz: float) -> str:
     """am|1470 (kHz) or fm|97.9 (MHz)."""
     if mode == "am":
         return f"am|{int(round(float(freq_mhz) * 1000))}"
+    if mode == "ssb":      # v3.10.0: 10 Hz tuning, so key by Hz
+        return f"ssb|{int(round(float(freq_mhz) * 1_000_000))}"
     return f"fm|{float(freq_mhz):.1f}"
 
 

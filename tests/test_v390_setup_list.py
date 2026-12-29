@@ -136,7 +136,7 @@ class SetupListTests(unittest.TestCase):
             self.assertTrue(self.d.experimental_label.isHidden())
 
     def test_versions_match(self):
-        self.assertEqual(__version__, "3.9.0")
+        self.assertEqual(__version__, "3.10.0")
         iss = (ROOT / "installer" / "ether-browser.iss").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertEqual(re.search(r'#define AppVersion "([^"]+)"', iss).group(1), __version__)

@@ -384,7 +384,8 @@ class RtlSdrWorker(QThread):
             # Tune and set gain before the stream starts.
             with self._lock:
                 freq, gain = self._freq, self._gain
-            device.set_center_freq(pipeline.hardware_center(freq))
+            applied_hw_center = int(pipeline.hardware_center(freq))
+            device.set_center_freq(applied_hw_center)
             applied_freq = freq
             self.applied_gain_db = device.set_gain(*gain)
             applied_gain = gain
@@ -426,11 +427,19 @@ class RtlSdrWorker(QThread):
                 if gain != applied_gain:
                     self.applied_gain_db = device.set_gain(*gain)
                     applied_gain = gain
-                if freq != applied_freq:
+                if freq != applied_freq and getattr(pipeline, "software_tune", False) \
+                        and applied_freq is not None \
+                        and int(pipeline.hardware_center(freq)) == applied_hw_center:
+                    # v3.10.0 SSB: small move inside the captured span; only the digital
+                    # mix changes, so the dongle keeps running and the audio is smooth.
+                    pipeline.set_tuned(freq)
+                    applied_freq = freq
+                elif freq != applied_freq:
                     if self.sweep is not None:
                         applied_gain = self._finish_sweep(device, applied_gain, cancelled=True,
                                                           message="Gain sweep stopped: you retuned.")
-                    device.set_center_freq(pipeline.hardware_center(freq))
+                    applied_hw_center = int(pipeline.hardware_center(freq))
+                    device.set_center_freq(applied_hw_center)
                     if self.active_read_mode == "sync":
                         device.reset_buffer()
                     pipeline.reset()

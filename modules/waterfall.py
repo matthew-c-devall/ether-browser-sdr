@@ -219,6 +219,8 @@ class WaterfallWidget(QWidget):
         return lo, hi
 
     def passband_label(self) -> str:
+        if getattr(self, "ssb_mode", False):
+            return f"{self._bw_hz / 1000:g} kHz SSB"
         if getattr(self, "am_mode", False):
             return f"{self._bw_hz / 1000:g} kHz AM"
         if self.is_asymmetric():

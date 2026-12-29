@@ -10,6 +10,7 @@ so their unit tests can run anywhere.
 try:
     from modules import fm_tab  # noqa: F401  (registers the FM module)
     from modules import am_tab  # noqa: F401  (registers the AM module, v3.8.0)
+    from modules import ssb_tab  # noqa: F401  (registers the shortwave SSB module, v3.10.0)
     from modules.base import (
         RadioTabWidget,
         create_radio_tab,

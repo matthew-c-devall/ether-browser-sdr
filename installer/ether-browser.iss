@@ -3,7 +3,7 @@
 ; Output: installer\Output\EtherBrowser-Setup-<version>.exe
 
 #define AppName "Ether Browser"
-#define AppVersion "3.9.0"
+#define AppVersion "3.10.0"
 #define AppPublisher "Discussions LLC"
 #define AppUrl "https://discussionsnetwork.co/ether-browser.html"
 #define SourceUrl "https://github.com/matthew-c-devall/ether-browser-sdr"

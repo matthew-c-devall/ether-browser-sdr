@@ -27,7 +27,7 @@ License: [MIT](LICENSE). Copyright (c) 2026 Discussions LLC.
 
 ## Install on Windows
 
-1. Download `EtherBrowser-Setup-3.9.0.exe` from the
+1. Download `EtherBrowser-Setup-3.10.0.exe` from the
    [releases page](https://github.com/matthew-c-devall/ether-browser-sdr/releases)
    and run it. It installs for your user account by default (no administrator needed);
    you can choose an all-users install in the setup wizard.
@@ -54,9 +54,30 @@ Type an `rf.` address into the address bar to tune:
 | --- | --- |
 | `rf.fm.97.9` | Commercial FM, 97.9 MHz |
 | `rf.am.1090` | Commercial AM, 1090 kHz |
+| `rf.ssb.14.250` | Shortwave SSB, 14.250 MHz (1.8 to 30 MHz, receive-only) |
 
 Anything that doesn't start with `rf.` is treated as a website
 (`example.com` becomes `https://example.com`) or, if it has spaces or no dot, as a search.
+
+## v3.10.0
+
+Test version. Shortwave SSB has not been tested on real signals yet.
+
+* **Shortwave SSB (receive-only):** `rf.ssb.<MHz>` opens a single-sideband tab for
+  1.8 to 30 MHz, for example `rf.ssb.14.250`. It uses the same USB and LSB
+  demodulators as the AM tab. Outside 1.8 to 30 MHz it shows the supported range.
+  The Airspy R2 / Mini cannot tune below 24 MHz, and the tab says so.
+* **Fine tuning:** 10 Hz steps end to end. Step choices are 10 Hz, 100 Hz, 1 kHz and
+  5 kHz, with the mouse wheel, arrow keys and click-to-tune on the waterfall.
+  Small moves shift the signal in software, so the dongle is not retuned each time.
+* **Ham band buttons:** 160, 80, 60, 40, 20, 17, 15, 12 and 10 m. Each goes to a US
+  voice frequency and picks the sideband: LSB on 160, 80 and 40 m, USB on 60 m and
+  on 20 m and up. Typing a frequency in or near a band picks the same sideband.
+  The USB / LSB switch overrides it. 30 m is left out because it has no voice.
+* **SSB sound:** 2.7 kHz voice filter (1.8, 2.1, 2.4, 2.7 or 3.0 kHz), low cut at
+  250 Hz, and a speech automatic gain that attacks fast, holds through short pauses
+  and decays slowly. Controls that need a carrier (SAM, Anti-Fade) are hidden.
+* **Demo mode:** with no radio, a simulated SSB signal is shown and labelled as simulated.
 
 ## Unreleased
 
