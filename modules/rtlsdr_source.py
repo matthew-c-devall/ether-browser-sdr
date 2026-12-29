@@ -1,11 +1,15 @@
-"""Thin ctypes wrapper around librtlsdr (rtlsdr.dll) - our own, not pyrtlsdr.
+r"""Thin ctypes wrapper around librtlsdr (rtlsdr.dll) - our own, not pyrtlsdr.
 
 Use the RTL-SDR Blog build of the library on Windows: it supports both the
 V3 (R820T2) and V4 (R828D) dongles. The library is searched for in this order:
 
   1. RADIO_BROWSER_RTLSDR_DLL (full path to the file), if set
   2. next to main.py (the project folder)
-  3. the project's drivers/ folder
+  3. the project's drivers/ folder (then drivers/x64/, where the release zip keeps it)
+  3b. (installed build) next to EtherBrowser.exe and its drivers/ folder
+  3c. the per-user driver folder written by SDR Setup:
+      %LOCALAPPDATA%\Ether Browser\drivers (Windows), or
+      ~/.local/share/Ether Browser/drivers elsewhere
   4. every folder on PATH
   5. (Linux/macOS only) the system library search path
 
@@ -55,6 +59,35 @@ def library_names(platform: str | None = None) -> list[str]:
     return ["librtlsdr.so.0", "librtlsdr.so", "librtlsdr.so.2"]
 
 
+def user_data_dir(environ: dict[str, str] | None = None,
+                 platform: str | None = None) -> Path:
+    """Per-user Ether Browser data folder (same place the installed app keeps recordings)."""
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+    if platform.startswith("win"):
+        base = environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    else:
+        base = environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "Ether Browser"
+
+
+def user_driver_dir(environ: dict[str, str] | None = None,
+                    platform: str | None = None) -> Path | None:
+    """Folder where SDR Setup saves the downloaded rtlsdr.dll.
+
+    ETHER_BROWSER_DRIVER_DIR overrides it (used by the tests so they never touch
+    the real folder). Returns None if the location can't be worked out.
+    """
+    environ = os.environ if environ is None else environ
+    override = environ.get("ETHER_BROWSER_DRIVER_DIR")
+    if override:
+        return Path(override)
+    try:
+        return user_data_dir(environ, platform) / "drivers"
+    except Exception:
+        return None
+
+
 def installed_app_dirs() -> list[Path]:
     """Folders of a frozen (PyInstaller) install: next to the .exe and the bundle dir."""
     if not getattr(sys, "frozen", False):
@@ -82,12 +115,18 @@ def candidate_paths(root: Path | None = None, path_env: str | None = None,
     override = environ.get(ENV_DLL)
     if override:
         found.append(Path(override))
-    folders: list[Path] = [root, root / "drivers"]
+    folders: list[Path] = [root, root / "drivers", root / "drivers" / "x64"]
     if root is None or root == PROJECT_ROOT:
         # Installed (PyInstaller) build: also look next to EtherBrowser.exe and in
         # a drivers folder beside it, where the user copies rtlsdr.dll.
         for extra in installed_app_dirs():
-            folders += [extra, extra / "drivers"]
+            folders += [extra, extra / "drivers", extra / "drivers" / "x64"]
+        # v3.8.7: per-user folder that SDR Setup downloads the driver into. It is
+        # writable for a normal user and shared by the installed app and the
+        # project copy, so the driver only has to be fetched once.
+        user_dir = user_driver_dir(environ, platform)
+        if user_dir is not None:
+            folders += [user_dir, user_dir / "x64"]
     folders += [Path(p) for p in path_env.split(os.pathsep) if p.strip()]
     for folder in folders:
         for name in names:

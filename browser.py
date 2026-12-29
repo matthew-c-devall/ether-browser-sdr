@@ -34,6 +34,7 @@ from modules.monitor import MonitorView
 from modules.scan_view import ScanView
 from modules.map_view import MapView
 from modules.presets import PresetStore
+from modules.rtlsdr_worker import RtlSdrWorker  # v3.8.7: SDR Setup checks whether we hold the dongle
 from rf_router import RfTarget, format_rf_address, parse_address
 from version import APP_NAME, __version__
 
@@ -486,6 +487,14 @@ class RadioBrowserWindow(QMainWindow):
         self.audio_action.triggered.connect(self.open_audio_settings)
         bar.addAction(self.audio_action)
 
+        # v3.8.7: reopen SDR Setup at any time
+        self.sdr_setup_action = QAction("SDR Setup", self)
+        self.sdr_setup_action.setToolTip("SDR Setup: check the driver and device, download the "
+                                        "RTL-SDR driver, or choose Demo (Ctrl+Shift+D)")
+        self.sdr_setup_action.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        self.sdr_setup_action.triggered.connect(lambda: self.open_sdr_setup())
+        bar.addAction(self.sdr_setup_action)
+
         new_tab_action = QAction(self)  # the "+" lives next to the tabs; Ctrl+T still works
         new_tab_action.setShortcut(QKeySequence.StandardKey.AddTab)
         new_tab_action.triggered.connect(self.add_home_tab)
@@ -591,6 +600,7 @@ class RadioBrowserWindow(QMainWindow):
             else:
                 if isinstance(result, RfTarget):
                     tab.show_radio(result)
+                    self._note_demo_fallback(tab)     # v3.8.7
                     if record:
                         tab.push_history(tab.address)
                 else:
@@ -945,6 +955,95 @@ class RadioBrowserWindow(QMainWindow):
         index = self.tabs.indexOf(tab)
         if index >= 0:
             self.tabs.setCurrentIndex(index)
+
+    # -- SDR Setup (v3.8.7) ------------------------------------------------
+    def _sdr_settings(self):
+        if getattr(self, "_setup_settings", None) is None:
+            from modules.settings import Settings
+            self._setup_settings = Settings()
+        return self._setup_settings
+
+    def _radio_in_use(self) -> bool:
+        """True if one of our own tabs is streaming from the dongle right now."""
+        for tab in self._radio_tabs():
+            radio = tab.radio
+            worker = getattr(radio, "_worker", None)
+            if isinstance(worker, RtlSdrWorker):
+                return True
+        worker = getattr(getattr(self, "monitor", None), "worker", None)
+        if isinstance(worker, RtlSdrWorker) and worker.isRunning():
+            return True
+        for th in (getattr(getattr(self, "scan", None), "thread", None),
+                   getattr(getattr(self, "map", None), "scan_thread", None)):
+            if th is not None and th.isRunning():
+                return True
+        return False
+
+    def open_sdr_setup(self, startup: bool = False):
+        """Show SDR Setup. Returns the dialog choice ('sdr', 'demo' or None)."""
+        from modules.sdr_setup import DEMO, USE_SDR, SdrSetupDialog
+        dlg = SdrSetupDialog(self, settings=self._sdr_settings(), radio_in_use=self._radio_in_use)
+        dlg.exec()
+        choice = dlg.choice
+        if choice == USE_SDR:
+            self._switch_radio_tabs_live()
+            self.statusBar().showMessage("SDR ready.", 5000)
+        elif choice == DEMO:
+            self.statusBar().showMessage(
+                "Simulated RF (Demo) chosen. No live reception. Open SDR Setup to use an SDR later.",
+                8000)
+        dlg.deleteLater()
+        return choice
+
+    def maybe_show_sdr_setup(self) -> bool:
+        """Called once after the window is shown: first run, or no working SDR."""
+        from modules.sdr_devices import probe_all
+        from modules.sdr_setup import should_show_setup
+        settings = self._sdr_settings()
+        try:
+            results = probe_all(try_open=not self._radio_in_use())
+        except Exception:
+            results = []
+        if not should_show_setup(settings, results):
+            return False
+        self.open_sdr_setup(startup=True)
+        return True
+
+    def _switch_radio_tabs_live(self) -> None:
+        """After setup reports a ready SDR, move open radio tabs from Demo to the SDR."""
+        for tab in self._radio_tabs():
+            radio = tab.radio
+            try:
+                if hasattr(radio, "source_combo") and getattr(radio, "_source_key", None) == "sim":
+                    radio.set_source("rtlsdr")
+                elif hasattr(radio, "_start_worker") and not getattr(radio, "_sim", True) \
+                        and radio.is_running():
+                    radio._start_worker()      # AM: retry the dongle now that it is ready
+            except Exception:
+                pass
+
+    def _note_demo_fallback(self, tab) -> None:
+        """Say plainly when a radio tab is on Demo because no SDR is working."""
+        if os.environ.get("RADIO_BROWSER_SOURCE", "").lower() == "sim":
+            return
+        radio = getattr(tab, "radio", None)
+        if radio is None:
+            return
+        on_sim = getattr(radio, "_source_key", None) == "sim" or (
+            not hasattr(radio, "_source_key") and getattr(radio, "_worker", None) is not None
+            and type(radio._worker).__name__.startswith("Sim"))
+        if not on_sim:
+            return
+        try:
+            chosen = bool(self._sdr_settings().get("sdr_demo_chosen", False))
+        except Exception:
+            chosen = False
+        if chosen:
+            self.statusBar().showMessage("Simulated RF (Demo). Open SDR Setup to use an SDR.", 6000)
+        else:
+            self.statusBar().showMessage(
+                "No working SDR found, so this tab is using Simulated RF (Demo), not live radio. "
+                "Open SDR Setup (Ctrl+Shift+D) to fix it.", 10000)
 
     def open_audio_settings(self) -> None:
         tab = self.current_tab()

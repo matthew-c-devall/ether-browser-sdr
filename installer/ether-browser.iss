@@ -3,7 +3,7 @@
 ; Output: installer\Output\EtherBrowser-Setup-<version>.exe
 
 #define AppName "Ether Browser"
-#define AppVersion "3.8.6"
+#define AppVersion "3.8.7"
 #define AppPublisher "Discussions LLC"
 #define AppUrl "https://discussionsnetwork.co/ether-browser.html"
 #define SourceUrl "https://github.com/matthew-c-devall/ether-browser-sdr"
@@ -66,4 +66,4 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\EtherBrowser.exe"; WorkingDi
 Filename: "{app}\EtherBrowser.exe"; WorkingDir: "{app}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [Messages]
-FinishedLabel=Setup has finished installing [name] on your computer.%n%nSimulated RF (Demo) mode works right away, with no hardware. For live FM and AM reception you need an RTL-SDR dongle, the WinUSB driver installed with Zadig, and rtlsdr.dll from the RTL-SDR Blog driver release copied into the drivers folder in the install folder. rtlsdr.dll is not included.
+FinishedLabel=Setup has finished installing [name] on your computer.%n%nSimulated RF (Demo) mode works right away, with no hardware. For live FM and AM reception you need an RTL-SDR dongle and the WinUSB driver installed with Zadig. On first start, SDR Setup can download the official RTL-SDR Blog rtlsdr.dll for you (only if you agree), or you can choose a copy you already have. rtlsdr.dll is not included.

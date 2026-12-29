@@ -27,16 +27,20 @@ License: [MIT](LICENSE). Copyright (c) 2026 Discussions LLC.
 
 ## Install on Windows
 
-1. Download `EtherBrowser-Setup-3.8.6.exe` from the
-   [v3.8.6 release](https://github.com/matthew-c-devall/ether-browser-sdr/releases/tag/v3.8.6)
+1. Download `EtherBrowser-Setup-3.8.7.exe` from the
+   [releases page](https://github.com/matthew-c-devall/ether-browser-sdr/releases)
    and run it. It installs for your user account by default (no administrator needed);
    you can choose an all-users install in the setup wizard.
-2. Start **Ether Browser** from the Start menu or desktop shortcut. It opens in
-   Simulated RF (Demo) mode, which works right away with no dongle.
-3. For live reception, install the WinUSB driver with Zadig and supply `rtlsdr.dll`
-   yourself (it is not bundled with the installer). Put `rtlsdr.dll` in a `drivers`
-   folder next to `EtherBrowser.exe` (or next to the .exe itself). See
-   [Getting rtlsdr.dll](#getting-rtlsdrdll-windows).
+2. Start **Ether Browser** from the Start menu or desktop shortcut. On the first
+   start, **SDR Setup** opens and checks for an RTL-SDR.
+3. For live reception, install the WinUSB driver with Zadig (SDR Setup shows the
+   steps) and get `rtlsdr.dll`. SDR Setup can download the official RTL-SDR Blog
+   driver for you after you agree, check its SHA256, and save `x64\rtlsdr.dll` in
+   `%LOCALAPPDATA%\Ether Browser\drivers`. You can also choose a copy you already
+   have. `rtlsdr.dll` is not bundled with the installer. A copy you already put in a
+   `drivers` folder next to `EtherBrowser.exe` (or next to the .exe itself) still
+   works. See [Getting rtlsdr.dll](#getting-rtlsdrdll-windows) and
+   [SDR Setup](#sdr-setup-v387).
 
 The installed app keeps recordings, saved scans, the station history and the map cache in
 `%LOCALAPPDATA%\Ether Browser`. Presets, settings and your saved location stay in
@@ -53,6 +57,49 @@ Type an `rf.` address into the address bar to tune:
 
 Anything that doesn't start with `rf.` is treated as a website
 (`example.com` becomes `https://example.com`) or, if it has spaces or no dot, as a search.
+
+## v3.8.7
+
+* **SDR Setup:** a device setup screen opens on the first start, and later whenever no
+  working SDR is found (unless you chose Demo). Open it again any time with the
+  **SDR Setup** toolbar button or Ctrl+Shift+D.
+* **Clear states:** Driver file missing; Driver file found but won't load; No SDR
+  detected; SDR detected but can't be opened (WinUSB not installed, or another program
+  is using it); Ready. When no SDR works, a radio tab says in the status bar that it is
+  using Simulated RF (Demo). Demo is only used as a labeled choice.
+* **Driver download:** **Download official driver...** asks first, then downloads the
+  RTL-SDR Blog `Release.zip` V1.4.1 from
+  https://github.com/rtlsdrblog/rtl-sdr-blog/releases/download/V1.4.1/Release.zip,
+  checks the pinned SHA256 of the zip
+  (`33d843f872ff317a43cb95300d011aa44a78ca9cfc1578f40a9b91fa90b88ea5`) and of the
+  `x64\rtlsdr.dll` inside it, checks the archive for unsafe paths, and saves only
+  `x64\rtlsdr.dll` to `%LOCALAPPDATA%\Ether Browser\drivers`. The installed app and
+  the project copy both look there. Offline, interrupted and checksum failures are
+  reported and nothing is installed. **Choose existing rtlsdr.dll or Release.zip...**
+  copies a driver you already have (a zip must match the pinned SHA256; a DLL must be
+  64-bit).
+* **License:** the RTL-SDR Blog driver (rtl-sdr-blog) is GPL-2.0. SDR Setup shows the
+  source and license. The driver is still never bundled or committed.
+* **Zadig steps** for WinUSB are shown in SDR Setup, with a link to
+  https://zadig.akeo.ie/ and a warning to pick **Bulk-In, Interface (Interface 0)**.
+* **Retry** checks again without restarting the app. When the SDR becomes ready and you
+  click **Use this SDR**, open radio tabs switch from Demo to the RTL-SDR.
+* The driver search also checks a `drivers\x64` folder, in case the release zip was
+  extracted there as-is.
+* Device layer (`modules/sdr_devices.py`): each SDR type is a backend with the same
+  states, so other SDRs can be added later.
+
+## SDR Setup (v3.8.7)
+
+1. Start Ether Browser. SDR Setup opens on the first start. Later, click **SDR Setup**
+   in the toolbar (or press Ctrl+Shift+D).
+2. Pick your device in the list (RTL-SDR for now) and read the state.
+3. **Driver file missing:** click **Download official driver...** and answer **Yes**, or
+   click **Choose existing rtlsdr.dll or Release.zip...**.
+4. **SDR detected but can't be opened**, or the dongle is plugged in but not detected:
+   follow the Zadig steps in the window, then click **Retry**.
+5. When it says **Ready**, click **Use this SDR**. To explore without an SDR, click
+   **Use Simulated RF (Demo)**.
 
 ## v3.8.6
 
@@ -203,8 +250,11 @@ The app looks for the DLL in this order:
 
 1. The full path in the `RADIO_BROWSER_RTLSDR_DLL` environment variable, if it's set
 2. Next to `main.py`
-3. The `drivers` folder
-4. Every folder on `PATH`
+3. The `drivers` folder, then `drivers\x64` (v3.8.7)
+4. For the installed app: next to `EtherBrowser.exe`, then its `drivers` and `drivers\x64` folders
+5. The per-user driver folder used by SDR Setup (v3.8.7): `%LOCALAPPDATA%\Ether Browser\drivers`
+   on Windows, or `~/.local/share/Ether Browser/drivers` elsewhere
+6. Every folder on `PATH`
 
 `.gitignore` skips DLLs, so the file never gets committed.
 

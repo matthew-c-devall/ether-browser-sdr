@@ -24,6 +24,8 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName(APP_TITLE)
     window = RadioBrowserWindow()
     window.show()
+    # v3.8.7: SDR Setup on first run, or when no working SDR is available.
+    QTimer.singleShot(0, window.maybe_show_sdr_setup)
     if quit_after is not None:
         QTimer.singleShot(int(quit_after * 1000), app.quit)
     return app.exec()
