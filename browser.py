@@ -372,6 +372,11 @@ class RadioBrowserWindow(QMainWindow):
         self.setWindowTitle(f"{APP_TITLE} v{__version__}")
         self.resize(1200, 800)
 
+        self._first_paint_done = False
+        self._startup_setup_pending = False
+        self._startup_setup_fired = False
+        self._startup_setup_fallback: QTimer | None = None
+        self._closing = False
         self._build_toolbar()
 
         self.tabs = BrowserTabWidget()
@@ -979,20 +984,81 @@ class RadioBrowserWindow(QMainWindow):
                 return True
         return False
 
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self._first_paint_done:
+            wh = self.windowHandle()
+            exposed = True if wh is None else wh.isExposed()
+            if exposed:
+                self._first_paint_done = True
+                if self._startup_setup_pending and not self._startup_setup_fired:
+                    QTimer.singleShot(0, self._fire_startup_sdr_setup)
+
+    def schedule_startup_sdr_setup(self, fallback_ms: int = 1200) -> None:
+        """Run startup SDR Setup only after the main window is exposed and painted.
+
+        On Windows with QtWebEngine, opening a modal dialog before the parent window
+        has had its first expose/paint can leave the main window invisible (taskbar
+        only, blank white preview) after the dialog closes. A fallback timer ensures
+        setup still runs if a headless/offscreen environment never delivers paintEvent.
+        """
+        if self._startup_setup_fired or self._closing:
+            return
+        self._startup_setup_pending = True
+        if self._first_paint_done:
+            QTimer.singleShot(0, self._fire_startup_sdr_setup)
+            return
+        if self._startup_setup_fallback is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._fire_startup_sdr_setup)
+            self._startup_setup_fallback = timer
+        self._startup_setup_fallback.start(max(1, int(fallback_ms)))
+
+    def _fire_startup_sdr_setup(self) -> None:
+        if self._startup_setup_fired or self._closing:
+            return
+        self._startup_setup_fired = True
+        self._startup_setup_pending = False
+        if self._startup_setup_fallback is not None:
+            self._startup_setup_fallback.stop()
+        self.maybe_show_sdr_setup()
+
+    def _ensure_window_visible(self) -> None:
+        """Make sure the main window is shown, repainted, raised and active without un-maximizing."""
+        if self._closing:
+            return
+        state = self.windowState()
+        if state & Qt.WindowState.WindowMinimized:
+            self.setWindowState((state & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        self.update()
+        self.repaint()
+        central = self.centralWidget()
+        if central is not None:
+            central.update()
+
     def open_sdr_setup(self, startup: bool = False):
         """Show SDR Setup. Returns the dialog choice ('sdr', 'demo' or None)."""
         from modules.sdr_setup import DEMO, USE_SDR, SdrSetupDialog
         dlg = SdrSetupDialog(self, settings=self._sdr_settings(), radio_in_use=self._radio_in_use)
-        dlg.exec()
-        choice = dlg.choice
-        if choice == USE_SDR:
-            self._switch_radio_tabs_live()
-            self.statusBar().showMessage("SDR ready.", 5000)
-        elif choice == DEMO:
-            self.statusBar().showMessage(
-                "Simulated RF (Demo) chosen. No live reception. Open SDR Setup to use an SDR later.",
-                8000)
-        dlg.deleteLater()
+        try:
+            dlg.exec()
+            choice = dlg.choice
+            if choice == USE_SDR:
+                self._switch_radio_tabs_live()
+                self.statusBar().showMessage("SDR ready.", 5000)
+            elif choice == DEMO:
+                self.statusBar().showMessage(
+                    "Simulated RF (Demo) chosen. No live reception. Open SDR Setup to use an SDR later.",
+                    8000)
+        finally:
+            dlg.deleteLater()
+            self._ensure_window_visible()
+            QTimer.singleShot(0, self._ensure_window_visible)
         return choice
 
     def maybe_show_sdr_setup(self) -> bool:
@@ -1054,6 +1120,9 @@ class RadioBrowserWindow(QMainWindow):
                                          5000)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closing = True
+        if getattr(self, "_startup_setup_fallback", None) is not None:
+            self._startup_setup_fallback.stop()
         self.monitor.stop()
         self.map.shutdown()
         self.scan.shutdown()

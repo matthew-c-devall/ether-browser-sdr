@@ -59,7 +59,7 @@ from modules.rds import RdsBitDecoder, SimRdsFeeder
 from modules.wbfm import (DEFAULT_BANDWIDTH_HZ, LEGACY_BANDWIDTH_HZ, STEREO_MIN_BANDWIDTH_HZ,
                           clamp_bandwidth)
 from modules.fm_reception import simulated_gain_point
-from modules.rtlsdr_source import detect_rtlsdr
+from modules.sdr_devices import detect_active_sdr as detect_rtlsdr
 from modules.rtlsdr_worker import RtlSdrWorker
 from modules.rtlsdr_source import RtlSdrError
 from modules.iq_replay import FileIqLibrary, read_info
@@ -1588,7 +1588,7 @@ class FmRadioTab(RadioTabWidget):
         caps = dict(getattr(self._worker, "caps", {}) or {})
         if self._source_key == SOURCE_FILE:
             caps.update(bias_tee=False, bias_tee_note="IQ replay: no dongle, so no bias-tee.")
-        elif not caps.get("bias_tee"):
+        elif not caps.get("bias_tee") and not caps.get("bias_tee_note"):
             caps["bias_tee_note"] = ("This rtlsdr.dll doesn't have rtlsdr_set_bias_tee. Install the "
                                      "RTL-SDR Blog driver release (the V4 needs it anyway).")
         self._set_caps(caps)

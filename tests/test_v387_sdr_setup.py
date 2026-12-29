@@ -127,7 +127,8 @@ class StateTests(unittest.TestCase):
         try:
             sd.register_backend(Other())
             ids = [r.backend_id for r in sd.probe_all()]
-            self.assertEqual(ids, ["rtlsdr", "other"])
+            self.assertEqual(ids[0], "rtlsdr")
+            self.assertIn("other", ids)
         finally:
             sd._BACKENDS[:] = before
 

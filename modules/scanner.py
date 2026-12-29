@@ -326,8 +326,8 @@ class RtlScanSource:
     kind = "rtlsdr"
 
     def __init__(self, library_factory=None) -> None:
-        from modules.rtlsdr_source import RtlSdrLibrary
-        self.library_factory = library_factory or RtlSdrLibrary.load
+        from modules import sdr_devices
+        self.library_factory = library_factory or sdr_devices.active_library_factory()
         self.dev = None
 
     def open(self, gain=("auto", 0.0)) -> None:

@@ -27,7 +27,7 @@ License: [MIT](LICENSE). Copyright (c) 2026 Discussions LLC.
 
 ## Install on Windows
 
-1. Download `EtherBrowser-Setup-3.8.7.exe` from the
+1. Download `EtherBrowser-Setup-3.8.9.exe` from the
    [releases page](https://github.com/matthew-c-devall/ether-browser-sdr/releases)
    and run it. It installs for your user account by default (no administrator needed);
    you can choose an all-users install in the setup wizard.
@@ -57,6 +57,54 @@ Type an `rf.` address into the address bar to tune:
 
 Anything that doesn't start with `rf.` is treated as a website
 (`example.com` becomes `https://example.com`) or, if it has spaces or no dot, as a search.
+
+## v3.8.9
+
+* **First-run window visibility fix (Windows):** startup SDR Setup waits until the main
+  window has been exposed and painted (with a safe fallback timer), and after the dialog
+  closes—by any choice or closing the window—Ether Browser ensures the main window is
+  shown, repainted, raised, and active without un-maximizing it.
+
+* **Multi-SDR support (experimental, untested on real hardware):** SDR Setup and the live
+  engine now support **Airspy R2 / Mini**, **Airspy HF+ (Dual Port / Discovery)**,
+  **HackRF One**, and **SDRplay (RSP1 / RSP1A / RSP1B / RSP2 / RSPduo / RSPdx)** via
+  direct `ctypes` bindings (`modules/sdr_backends.py`). Direct `ctypes` was chosen over
+  SoapySDR because `pothosware/SoapySDR` publishes no official Windows binaries or Python
+  3.13 wheels, whereas direct `ctypes` requires zero extra Python packages and matches
+  Ether Browser's existing `rtlsdr.dll` design.
+* **Honest hardware differences:** every non-RTL backend is labeled **experimental
+  (untested on real hardware)**, handles its native sample format (`float32` I/Q for
+  Airspy / Airspy HF+, signed `int8` I/Q for HackRF, split `int16` I/Q for SDRplay),
+  resamples its native sample rate to 1.92 Msps (`StreamingResampler`) for FM/AM
+  reception, waterfall, monitor, scans, and recording, enforces real tuning range limits
+  (for example, Airspy R2/Mini starts at 24 MHz and HackRF One starts at 1 MHz), and
+  disables or explains controls that do not apply (such as ppm or bias-tee).
+* **Official driver sources & licenses (never bundled):**
+  * **RTL-SDR Blog V1.4.1** (`rtlsdr.dll`, GPL-2.0): one-click verified download with
+    pinned SHA256 (`33d843f872ff317a43cb95300d011aa44a78ca9cfc1578f40a9b91fa90b88ea5`).
+  * **Airspy R2 / Mini v1.0.10** (`airspy.dll`, BSD-3-Clause `libairspy`; official zip
+    bundles LGPL-2.1 `libusb-1.0.dll` and `pthreadVC2.dll`): one-click verified download
+    from `https://github.com/airspy/airspyone_host/releases/download/v1.0.10/airspy_host_tools_win32_x86_x64_v1_0_10.zip`
+    with pinned SHA256 (`fcf1f0e10a8377a342162d0e7e929c1221b013573f80205544d681e1f9d4a551`),
+    saved into `%LOCALAPPDATA%\Ether Browser\drivers\airspy`.
+  * **Airspy HF+** (`airspyhf.dll`, BSD-3-Clause): no standalone Windows DLL zip on GitHub
+    Releases; SDR Setup links to `https://github.com/airspy/airspyhf` and
+    `https://airspy.com/download/` and lets you choose an existing 64-bit `airspyhf.dll`.
+  * **HackRF One** (`hackrf.dll`, GPL-2.0): no standalone Windows DLL zip on GitHub
+    Releases; SDR Setup links to `https://github.com/greatscottgadgets/hackrf/releases`
+    and the official Windows install docs (Radioconda) and lets you choose an existing
+    64-bit `hackrf.dll`.
+  * **SDRplay RSP family** (`sdrplay_api.dll`, proprietary SDRplay Hardware API v3):
+    never auto-downloaded; SDR Setup opens `https://www.sdrplay.com/api/` and auto-checks
+    `C:\Program Files\SDRplay\API\x64\sdrplay_api.dll` (or lets you choose it).
+* **Other common SDRs listed honestly:** PlutoSDR, LimeSDR, USRP, BladeRF, and FUNcube
+  Dongle appear in SDR Setup with links to their official maker pages and a clear
+  **Not supported yet** state.
+* **RTL-SDR stays the default:** when several SDRs are ready, RTL-SDR remains the default
+  unless you pick another device in SDR Setup; your choice is remembered in `settings.json`.
+* **Fallback DLL loading fix:** if an earlier-found `rtlsdr.dll` (or other SDR DLL) fails
+  to load, Ether Browser now tries every later candidate copy—including the per-user
+  downloaded copy—and reports which file was loaded and which earlier copies were skipped.
 
 ## v3.8.7
 

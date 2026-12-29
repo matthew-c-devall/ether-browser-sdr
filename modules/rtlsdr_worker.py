@@ -20,6 +20,7 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from modules.live_fm import LiveFmPipeline
+from modules import sdr_devices
 from modules.rtlsdr_source import RtlSdrError, RtlSdrLibrary, iq_from_u8
 from modules.wbfm import DEFAULT_BANDWIDTH_HZ, FS_IN
 from modules.fm_reception import GainSweep, clip_fraction, rms_counts
@@ -92,7 +93,7 @@ class RtlSdrWorker(QThread):
         super().__init__(parent)
         self.generation = generation
         self.device_index = device_index
-        self.library_factory = library_factory or RtlSdrLibrary.load
+        self.library_factory = library_factory or sdr_devices.active_library_factory()
         self.audio_write = audio_write
         self.display_fps = display_fps if display_fps is not None else display_fps_from_env()
         self.ack_required = ack_required
@@ -251,7 +252,7 @@ class RtlSdrWorker(QThread):
 
     # -- DSP thread helpers ---------------------------------------------------------
     def _apply_ppm(self, device, ppm: int) -> int:
-        if hasattr(device, "set_freq_correction"):
+        if self.caps.get("ppm") and hasattr(device, "set_freq_correction"):
             try:
                 device.set_freq_correction(int(ppm))
             except Exception:
@@ -342,8 +343,14 @@ class RtlSdrWorker(QThread):
             pipeline.demod.set_equalizer(eq)
             pipeline.demod.blend_enabled = blend
             applied_eq, applied_blend = eq, blend
-            self.caps = {"bias_tee": bool(getattr(device, "supports_bias_tee", False)),
-                         "ppm": hasattr(device, "set_freq_correction")}
+            self.caps = {
+                "bias_tee": bool(getattr(device, "supports_bias_tee", False)),
+                "bias_tee_note": str(getattr(device, "bias_tee_note", "")),
+                "ppm": bool(getattr(device, "supports_ppm", hasattr(device, "set_freq_correction"))),
+                "ppm_note": str(getattr(device, "ppm_note", "")),
+                "auto_gain": bool(getattr(device, "supports_auto_gain", True)),
+                "experimental": bool(getattr(device, "experimental", False)),
+            }
             applied_ppm = self._apply_ppm(device, ppm)
             applied_bias = self._apply_bias(device, bias)
             gains = device.tuner_gains_db()

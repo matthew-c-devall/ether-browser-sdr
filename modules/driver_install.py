@@ -307,3 +307,182 @@ def install_existing(path: str | os.PathLike, folder: Path | None = None) -> Ins
             except OSError:
                 pass
     return InstallResult(dest, sha256_file(dest), str(src))
+
+
+# ---------------------------------------------------------------------------
+# Multi-SDR official sources (v3.8.8, Part B)
+# ---------------------------------------------------------------------------
+# Airspy R2 / Mini: official Windows release on GitHub (BSD-3-Clause libairspy;
+# zip also includes LGPL-2.1 libusb-1.0.dll and pthreadVC2.dll).
+AIRSPY_DRIVER_VERSION = "v1.0.10"
+AIRSPY_DRIVER_URL = (
+    "https://github.com/airspy/airspyone_host/releases/download/"
+    "v1.0.10/airspy_host_tools_win32_x86_x64_v1_0_10.zip"
+)
+AIRSPY_DRIVER_RELEASE_PAGE = "https://github.com/airspy/airspyone_host/releases/tag/v1.0.10"
+AIRSPY_DRIVER_SOURCE_PAGE = "https://github.com/airspy/airspyone_host"
+AIRSPY_DRIVER_LICENSE = "BSD-3-Clause (libairspy); bundles LGPL-2.1 libusb-1.0.dll and pthreadVC2.dll"
+AIRSPY_DRIVER_ZIP_SHA256 = "fcf1f0e10a8377a342162d0e7e929c1221b013573f80205544d681e1f9d4a551"
+AIRSPY_DRIVER_DLL_SHA256 = "ae749054078a89b3f23481abffc8455d3e9e2e238e0732eecc47cf2decdc7b26"
+AIRSPY_DRIVER_MEMBERS = {
+    "airspy.dll": (
+        "airspy_host_tools_win32_x86_x64_v1_0_10/x64/airspy.dll",
+        AIRSPY_DRIVER_DLL_SHA256,
+    ),
+    "libusb-1.0.dll": (
+        "airspy_host_tools_win32_x86_x64_v1_0_10/x64/libusb-1.0.dll",
+        "a7a158154b5c4abfb1993df8c2d397c44990a33c22f8e732a595f249b062897e",
+    ),
+    "pthreadVC2.dll": (
+        "airspy_host_tools_win32_x86_x64_v1_0_10/x64/pthreadVC2.dll",
+        "0e6af724609ef6846982ef717013426c359c455fff324e906d8d55c8bb88d16e",
+    ),
+}
+
+# Airspy HF+ (Dual Port / Discovery): BSD-3-Clause, no standalone Windows DLL
+# zip on GitHub Releases (source tarballs only; airspyhf.dll ships with SDR#).
+AIRSPYHF_OFFICIAL_URL = "https://github.com/airspy/airspyhf"
+AIRSPYHF_DOWNLOAD_PAGE = "https://airspy.com/download/"
+AIRSPYHF_LICENSE = "BSD-3-Clause (libairspyhf)"
+
+# HackRF One: GPL-2.0, no standalone Windows DLL zip on GitHub Releases
+# (Great Scott Gadgets recommends Radioconda or building from source).
+HACKRF_OFFICIAL_URL = "https://github.com/greatscottgadgets/hackrf/releases"
+HACKRF_DOCS_URL = "https://hackrf.readthedocs.io/en/latest/installing_hackrf_software.html"
+HACKRF_LICENSE = "GPL-2.0 (HackRF host software)"
+
+# SDRplay RSP family: proprietary Hardware API v3.15 (never one-click download).
+SDRPLAY_OFFICIAL_URL = "https://www.sdrplay.com/api/"
+SDRPLAY_LICENSE = "Proprietary (SDRplay Hardware API v3)"
+
+
+def target_backend_dir(backend_id: str, folder: Path | None = None) -> Path:
+    base = folder if folder is not None else user_driver_dir()
+    if base is None:
+        raise DriverInstallError("Couldn't find a writable folder for the driver.")
+    return Path(base) / backend_id
+
+
+def extract_airspy_dlls(
+    zip_bytes: bytes,
+    members: dict[str, tuple[str, str | None]] | None = None,
+) -> dict[str, bytes]:
+    """Extract x64 Airspy DLLs (airspy.dll, libusb-1.0.dll, pthreadVC2.dll) after safety checks."""
+    members = AIRSPY_DRIVER_MEMBERS if members is None else members
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    except zipfile.BadZipFile as exc:
+        raise DriverInstallError("The downloaded Airspy archive isn't a valid zip file. "
+                                 "Nothing was installed.", "unsafe_archive") from exc
+    extracted: dict[str, bytes] = {}
+    with zf:
+        check_archive_safe(zf)
+        for out_name, (member_path, expected_sha) in members.items():
+            try:
+                info = zf.getinfo(member_path)
+            except KeyError as exc:
+                raise DriverInstallError(
+                    f"The Airspy archive doesn't contain {member_path}. Nothing was installed.",
+                    "unsafe_archive") from exc
+            try:
+                data = zf.read(info)
+            except (zipfile.BadZipFile, EOFError, OSError) as exc:
+                raise DriverInstallError("The Airspy archive is damaged. Nothing was installed.",
+                                         "unsafe_archive") from exc
+            if expected_sha and sha256_bytes(data) != expected_sha.lower():
+                raise DriverInstallError(
+                    f"{out_name} inside the Airspy archive doesn't match the expected checksum. "
+                    "Nothing was installed.", "hash_mismatch")
+            if dll_bitness_bytes(data) != "x64":
+                raise DriverInstallError(
+                    f"The extracted {out_name} isn't a 64-bit Windows DLL. Nothing was installed.")
+            extracted[out_name] = data
+    return extracted
+
+
+def install_airspy_from_zip_bytes(
+    zip_bytes: bytes,
+    folder: Path | None = None,
+    expect_zip_sha256: str | None = AIRSPY_DRIVER_ZIP_SHA256,
+    members: dict[str, tuple[str, str | None]] | None = None,
+    source: str = AIRSPY_DRIVER_URL,
+) -> InstallResult:
+    got = sha256_bytes(zip_bytes)
+    if expect_zip_sha256 and got != expect_zip_sha256.lower():
+        raise DriverInstallError(
+            "The downloaded Airspy driver doesn't match the expected SHA256 checksum, so it was "
+            f"not installed. Expected {expect_zip_sha256.lower()}, got {got}.",
+            "hash_mismatch")
+    files = extract_airspy_dlls(zip_bytes, members=members)
+    dest_dir = target_backend_dir("airspy", folder)
+    for out_name, data in files.items():
+        _atomic_write(dest_dir / out_name, data)
+    dll_path = dest_dir / "airspy.dll"
+    return InstallResult(dll_path, sha256_bytes(files["airspy.dll"]), source)
+
+
+def download_and_install_airspy(
+    folder: Path | None = None,
+    url: str = AIRSPY_DRIVER_URL,
+    progress: Callable[[int, int | None], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    opener: Callable | None = None,
+    expect_zip_sha256: str | None = AIRSPY_DRIVER_ZIP_SHA256,
+    members: dict[str, tuple[str, str | None]] | None = None,
+) -> InstallResult:
+    """Download the pinned Airspy v1.0.10 release, verify it, and save x64 DLLs."""
+    data = download_bytes(url, progress=progress, cancelled=cancelled, opener=opener)
+    return install_airspy_from_zip_bytes(
+        data, folder=folder, expect_zip_sha256=expect_zip_sha256,
+        members=members, source=url)
+
+
+def install_existing_airspy(path: str | os.PathLike, folder: Path | None = None) -> InstallResult:
+    """Install Airspy from an existing airspy.dll or the official v1.0.10 zip."""
+    src = Path(path)
+    if not src.is_file():
+        raise DriverInstallError(f"{src} doesn't exist.")
+    if src.suffix.lower() == ".zip":
+        if src.stat().st_size > MAX_ZIP_BYTES:
+            raise DriverInstallError("That zip file is too large to be the Airspy driver release.")
+        return install_airspy_from_zip_bytes(src.read_bytes(), folder=folder, source=str(src))
+    return install_existing_dll(src, backend_id="airspy", target_name="airspy.dll", folder=folder)
+
+
+def install_existing_dll(
+    path: str | os.PathLike,
+    backend_id: str,
+    target_name: str,
+    folder: Path | None = None,
+    copy_file: bool = True,
+) -> InstallResult:
+    """Validate an existing 64-bit Windows DLL (and optionally copy it into drivers/<backend_id>)."""
+    src = Path(path)
+    if not src.is_file():
+        raise DriverInstallError(f"{src} doesn't exist.")
+    bits = dll_bitness(src)
+    if bits is None:
+        raise DriverInstallError(f"{src.name} isn't a Windows DLL. Choose {target_name}.")
+    if bits != "x64":
+        raise DriverInstallError(
+            f"{src.name} is a {bits} DLL, but Ether Browser needs the 64-bit (x64) {target_name}.")
+    if not copy_file:
+        return InstallResult(src.resolve(), sha256_file(src), str(src))
+    dest_dir = target_backend_dir(backend_id, folder)
+    dest = dest_dir / target_name
+    if src.resolve() != dest.resolve():
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".part")
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dest)
+        except OSError as exc:
+            raise DriverInstallError(f"Couldn't copy {src.name} ({exc}).") from exc
+    for companion in ("libusb-1.0.dll", "pthreadVC2.dll", "pthreadVCE2.dll", "libwinpthread-1.dll"):
+        side = src.parent / companion
+        if side.is_file():
+            try:
+                shutil.copyfile(side, dest.parent / companion)
+            except OSError:
+                pass
+    return InstallResult(dest, sha256_file(dest), str(src))

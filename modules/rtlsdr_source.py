@@ -134,18 +134,39 @@ def candidate_paths(root: Path | None = None, path_env: str | None = None,
     return found
 
 
-def find_rtlsdr_library(root: Path | None = None, path_env: str | None = None,
-                        platform: str | None = None,
-                        environ: dict[str, str] | None = None) -> Path | None:
+def existing_candidate_paths(root: Path | None = None, path_env: str | None = None,
+                             platform: str | None = None,
+                             environ: dict[str, str] | None = None) -> list[Path]:
+    """All existing rtlsdr library files in priority order, deduplicated."""
+    out: list[Path] = []
+    seen: set[str] = set()
     for path in candidate_paths(root, path_env, platform, environ):
-        if path.is_file():
-            return path
+        if not path.is_file():
+            continue
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
     platform = sys.platform if platform is None else platform
     if not platform.startswith("win"):
         name = ctypes.util.find_library("rtlsdr")
         if name:
-            return Path(name)
-    return None
+            p = Path(name)
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                out.append(p)
+    return out
+
+
+def find_rtlsdr_library(root: Path | None = None, path_env: str | None = None,
+                        platform: str | None = None,
+                        environ: dict[str, str] | None = None) -> Path | None:
+    found = existing_candidate_paths(root, path_env, platform, environ)
+    return found[0] if found else None
 
 
 # name: (argtypes, restype)
@@ -216,9 +237,11 @@ def nearest_gain(gains_tenth_db: Iterable[int], gain_db: float) -> int:
 class RtlSdrLibrary:
     """The loaded librtlsdr with argtypes/restypes bound."""
 
-    def __init__(self, cdll, path: Path | None = None) -> None:
+    def __init__(self, cdll, path: Path | None = None,
+                 skipped_paths: list[tuple[Path, str]] | None = None) -> None:
         self.lib = cdll
         self.path = path
+        self.skipped_paths: list[tuple[Path, str]] = list(skipped_paths or [])
         missing = []
         for name, (argtypes, restype) in _SIGNATURES.items():
             fn = getattr(cdll, name, None)
@@ -245,14 +268,8 @@ class RtlSdrLibrary:
                               f"Use the RTL-SDR Blog release. {README_HINT}")
 
     @classmethod
-    def load(cls, path: str | os.PathLike | None = None,
-             loader: Callable[[str], object] | None = None,
-             finder: Callable[[], Path | None] = find_rtlsdr_library) -> "RtlSdrLibrary":
-        found = Path(path) if path is not None else finder()
-        if found is None:
-            raise RtlSdrNotFound(
-                "rtlsdr.dll not found. Put it in the project's drivers folder "
-                f"(or next to main.py). {README_HINT}")
+    def _load_one(cls, found: Path, loader: Callable[[str], object] | None = None,
+                  skipped_paths: list[tuple[Path, str]] | None = None) -> "RtlSdrLibrary":
         if sys.platform.startswith("win") and hasattr(os, "add_dll_directory") \
                 and found.parent.is_dir():
             # Lets older releases find libusb-1.0.dll sitting next to rtlsdr.dll.
@@ -263,7 +280,40 @@ class RtlSdrLibrary:
             raise RtlSdrError(
                 f"Couldn't load {found.name} ({exc}). Make sure it's the 64-bit "
                 f"(x64) build and that 64-bit Python is running. {README_HINT}") from exc
-        return cls(cdll, found)
+        return cls(cdll, found, skipped_paths=skipped_paths)
+
+    @classmethod
+    def load(cls, path: str | os.PathLike | None = None,
+             loader: Callable[[str], object] | None = None,
+             finder: Callable[[], Path | None] = find_rtlsdr_library,
+             *,
+             candidates_finder: Callable[[], list[Path]] | None = None) -> "RtlSdrLibrary":
+        if path is not None:
+            return cls._load_one(Path(path), loader=loader)
+        if candidates_finder is not None:
+            candidates = list(candidates_finder())
+        elif finder is find_rtlsdr_library:
+            candidates = existing_candidate_paths()
+        else:
+            one = finder()
+            candidates = [one] if one is not None else []
+        if not candidates:
+            raise RtlSdrNotFound(
+                "rtlsdr.dll not found. Put it in the project's drivers folder "
+                f"(or next to main.py). {README_HINT}")
+        skipped: list[tuple[Path, str]] = []
+        last_exc: Exception | None = None
+        for cand in candidates:
+            try:
+                return cls._load_one(cand, loader=loader, skipped_paths=skipped)
+            except RtlSdrError as exc:
+                skipped.append((cand, str(exc)))
+                last_exc = exc
+        if len(skipped) == 1 and last_exc is not None:
+            raise last_exc
+        summary = "; ".join(f"{p} ({msg})" for p, msg in skipped)
+        raise RtlSdrError(
+            f"Found {len(skipped)} copies of rtlsdr.dll, but none could be loaded: {summary}")
 
     def device_count(self) -> int:
         return int(self.lib.rtlsdr_get_device_count())

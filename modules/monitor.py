@@ -532,9 +532,9 @@ class MonitorEngine(QObject):
     def _start_live(self) -> None:
         from modules.audio_out import AudioOutput
         from modules.monitor_worker import MonitorWorker
-        from modules.rtlsdr_source import detect_rtlsdr
+        from modules.sdr_devices import detect_active_sdr
         if self.library_factory is None:
-            found, msg = detect_rtlsdr()
+            found, msg = detect_active_sdr()
             if not found:
                 self.message.emit(msg)
                 return
@@ -767,8 +767,8 @@ class MonitorView(QWidget):
             return False
         if self.engine.library_factory is not None:
             return True
-        from modules.rtlsdr_source import detect_rtlsdr
-        return bool(detect_rtlsdr()[0])
+        from modules.sdr_devices import detect_active_sdr
+        return bool(detect_active_sdr()[0])
 
     def choose_default_source(self) -> str:
         """Live audio from the dongle whenever one is present, unless the user chose

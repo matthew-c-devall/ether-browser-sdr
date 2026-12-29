@@ -30,6 +30,7 @@ from modules.iq_replay import GAIN_STEPS_DB
 from modules.presets import PresetStore
 from modules.recorder import (IQ_WARNING, IqRecorder, RecorderError, WavRecorder, fmt_elapsed,
                               fmt_size, make_path, recordings_dir)
+from modules import sdr_devices
 from modules.rtlsdr_source import RtlSdrLibrary, detect_rtlsdr
 from modules.replay import ReplayBuffer
 from modules.rtlsdr_worker import RtlSdrWorker
@@ -201,7 +202,7 @@ class AmRadioTab(RadioTabWidget):
         self._worker = None
         self._generation = 0
         self._sim = os.environ.get("RADIO_BROWSER_SOURCE", "").lower() == "sim"
-        self.live_library_factory = type(self).default_live_library_factory or RtlSdrLibrary.load  # v3.8.1: same loader as FM
+        self.live_library_factory = type(self).default_live_library_factory or sdr_devices.active_library_factory()  # v3.8.8: active SDR
         self.audio = AudioOutput(self)
         self._muted = False
         self.settings = dict(preset_settings("AM Talk / News"), antifade=False)
@@ -832,7 +833,7 @@ class AmRadioTab(RadioTabWidget):
         self.status_label.setText(f"Starting {kind}...")
 
     def detect(self):
-        return detect_rtlsdr()
+        return sdr_devices.detect_active_sdr()
 
     def _stop_worker(self) -> None:
         w, self._worker = self._worker, None

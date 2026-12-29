@@ -1,0 +1,1756 @@
+r"""Direct ctypes backends for non-RTL SDRs (v3.8.8, Part B).
+
+Every backend here is marked **experimental** (untested on real Windows
+hardware). Each implements the same Library / Device contract that
+RtlSdrWorker, MonitorWorker, Scanner, and IqRecorder already expect from
+modules.rtlsdr_source:
+
+* lib.device_count(), lib.device_name(index), lib.open(index)
+* device.set_sample_rate(hz), device.sample_rate()
+* device.set_center_freq(hz), device.center_freq()
+* device.tuner_name(), device.tuner_gains_db(), device.set_gain(auto, gain_db)
+* device.read_iq(num_samples), device.read_async(callback, buf_num, buf_len),
+  device.cancel_async(), device.reset_buffer(), device.close()
+* Capability flags: supports_async, supports_bias_tee, supports_ppm,
+  supports_auto_gain, bias_tee_note, ppm_note, experimental
+
+Every backend delivers np.complex64 chunks normalized to about -1..1 at the
+requested output sample rate (1.92 Msps for Ether Browser FM/AM pipelines),
+resampling internally when the hardware native sample rate differs.
+
+Nothing here imports Qt.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import os
+import sys
+import threading
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+
+from modules.rtlsdr_source import (
+    PROJECT_ROOT,
+    RtlSdrError,
+    RtlSdrNotFound,
+    installed_app_dirs,
+    user_driver_dir,
+)
+from modules.wbfm import FS_IN
+
+# ---------------------------------------------------------------------------
+# Sample format conversions -> complex64 in about -1..1
+# ---------------------------------------------------------------------------
+
+
+def iq_from_f32(raw) -> np.ndarray:
+    """Interleaved float32 I/Q (Airspy R2/Mini FLOAT32_IQ, Airspy HF+) -> complex64."""
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = np.frombuffer(raw, dtype=np.float32)
+    else:
+        data = np.asarray(raw, dtype=np.float32).ravel()
+    n = (len(data) // 2) * 2
+    if n == 0:
+        return np.empty(0, dtype=np.complex64)
+    out = np.empty(n // 2, dtype=np.complex64)
+    out.view(np.float32)[:] = data[:n]
+    return out
+
+
+def iq_from_i16_interleaved(raw) -> np.ndarray:
+    """Interleaved signed int16 I/Q -> complex64 in -1..1."""
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = np.frombuffer(raw, dtype=np.int16)
+    else:
+        data = np.asarray(raw, dtype=np.int16).ravel()
+    n = (len(data) // 2) * 2
+    if n == 0:
+        return np.empty(0, dtype=np.complex64)
+    out = np.empty(n // 2, dtype=np.complex64)
+    flat = out.view(np.float32)
+    np.multiply(data[:n], np.float32(1.0 / 32768.0), out=flat, casting="unsafe")
+    return out
+
+
+def iq_from_s8(raw) -> np.ndarray:
+    """Interleaved signed int8 I/Q (HackRF One, -128..127) -> complex64 in -1..1."""
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = np.frombuffer(raw, dtype=np.int8)
+    else:
+        data = np.asarray(raw, dtype=np.int8).ravel()
+    n = (len(data) // 2) * 2
+    if n == 0:
+        return np.empty(0, dtype=np.complex64)
+    out = np.empty(n // 2, dtype=np.complex64)
+    flat = out.view(np.float32)
+    np.multiply(data[:n], np.float32(1.0 / 128.0), out=flat, casting="unsafe")
+    return out
+
+
+def iq_from_i16_split(xi, xq) -> np.ndarray:
+    """Separate signed int16 I and Q buffers (SDRplay API v3) -> complex64 in -1..1."""
+    i_arr = np.asarray(xi, dtype=np.int16).ravel()
+    q_arr = np.asarray(xq, dtype=np.int16).ravel()
+    n = min(len(i_arr), len(q_arr))
+    if n == 0:
+        return np.empty(0, dtype=np.complex64)
+    out = np.empty(n, dtype=np.complex64)
+    scale = np.float32(1.0 / 32768.0)
+    out.real = i_arr[:n].astype(np.float32) * scale
+    out.imag = q_arr[:n].astype(np.float32) * scale
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Streaming resampler (native hardware rate -> FS_IN = 1.92 Msps)
+# ---------------------------------------------------------------------------
+
+
+class StreamingResampler:
+    """Phase-continuous complex64 resampler from hardware rate to DSP rate.
+
+    Pass-through when fs_in == fs_out. When downsampling, applies a
+    lightweight windowed-sinc FIR anti-aliasing filter with overlap state
+    before linear fractional interpolation.
+    """
+
+    def __init__(self, fs_in: float, fs_out: float = FS_IN, taps: int = 31) -> None:
+        self.fs_in = float(fs_in)
+        self.fs_out = float(fs_out)
+        self.passthrough = int(round(self.fs_in)) == int(round(self.fs_out))
+        self._step = self.fs_in / self.fs_out
+        self._pos = 0.0
+        self._last: np.complex64 | None = None
+        if not self.passthrough and self.fs_in > self.fs_out:
+            cutoff = 0.45 * self.fs_out
+            n = int(taps) | 1
+            t = np.arange(n, dtype=np.float64) - (n - 1) / 2.0
+            h = (2.0 * cutoff / self.fs_in) * np.sinc(2.0 * cutoff / self.fs_in * t)
+            h *= np.hanning(n)
+            self._h = (h / np.sum(h)).astype(np.float32)
+            self._zi = np.zeros(n - 1, dtype=np.complex64)
+        else:
+            self._h = None
+            self._zi = None
+
+    def reset(self) -> None:
+        self._pos = 0.0
+        self._last = None
+        if self._zi is not None:
+            self._zi[:] = 0
+
+    def process(self, iq: np.ndarray) -> np.ndarray:
+        x = np.asarray(iq, dtype=np.complex64)
+        if len(x) == 0:
+            return x
+        if self.passthrough:
+            return x
+        if self._h is not None:
+            buf = np.concatenate((self._zi, x))
+            yr = np.convolve(buf.real, self._h, mode="valid")
+            yi = np.convolve(buf.imag, self._h, mode="valid")
+            self._zi = buf[len(buf) - len(self._zi):].copy()
+            x = (yr + 1j * yi).astype(np.complex64)
+        if self._last is not None:
+            x_ext = np.empty(len(x) + 1, dtype=np.complex64)
+            x_ext[0] = self._last
+            x_ext[1:] = x
+            offset = 1.0
+        else:
+            x_ext = x
+            offset = 0.0
+        self._last = x[-1]
+        n_ext = len(x_ext)
+        start = self._pos + offset
+        max_idx = n_ext - 1.0
+        if start >= max_idx:
+            self._pos = start - max_idx
+            return np.empty(0, dtype=np.complex64)
+        count = int(np.floor((max_idx - start) / self._step)) + 1
+        positions = start + np.arange(count, dtype=np.float64) * self._step
+        positions = positions[positions < max_idx]
+        if len(positions) == 0:
+            self._pos = start - max_idx
+            return np.empty(0, dtype=np.complex64)
+        self._pos = float(positions[-1] + self._step - max_idx)
+        idx = positions.astype(np.int64)
+        frac = (positions - idx).astype(np.float32)
+        out = x_ext[idx] * (np.float32(1.0) - frac) + x_ext[idx + 1] * frac
+        return out.astype(np.complex64, copy=False)
+
+
+# ---------------------------------------------------------------------------
+# Generic multi-candidate DLL search and fallback loader
+# ---------------------------------------------------------------------------
+
+
+def backend_candidate_paths(
+    backend_id: str,
+    names: list[str],
+    env_var: str,
+    extra_dirs: list[Path] | None = None,
+    saved_path: str | Path | None = None,
+    root: Path | None = None,
+    path_env: str | None = None,
+    platform: str | None = None,
+    environ: dict[str, str] | None = None,
+) -> list[Path]:
+    """Candidate DLL/SO paths in priority order for a non-RTL backend."""
+    root = PROJECT_ROOT if root is None else Path(root)
+    environ = os.environ if environ is None else environ
+    path_env = environ.get("PATH", "") if path_env is None else path_env
+    out: list[Path] = []
+    override = environ.get(env_var)
+    if override:
+        out.append(Path(override))
+    if saved_path:
+        out.append(Path(saved_path))
+    folders: list[Path] = [
+        root / "drivers" / backend_id,
+        root / "drivers" / backend_id / "x64",
+        root / "drivers",
+        root / "drivers" / "x64",
+        root,
+    ]
+    if root == PROJECT_ROOT:
+        for extra in installed_app_dirs():
+            folders += [
+                extra / "drivers" / backend_id,
+                extra / "drivers",
+                extra,
+            ]
+        user_dir = user_driver_dir(environ, platform)
+        if user_dir is not None:
+            folders += [
+                user_dir / backend_id,
+                user_dir / backend_id / "x64",
+                user_dir,
+                user_dir / "x64",
+            ]
+    if extra_dirs:
+        folders.extend(extra_dirs)
+    folders += [Path(p) for p in path_env.split(os.pathsep) if p.strip()]
+    for folder in folders:
+        for name in names:
+            out.append(folder / name)
+    return out
+
+
+def existing_backend_paths(
+    candidates: list[Path],
+    unix_lib_name: str | None = None,
+    platform: str | None = None,
+) -> list[Path]:
+    platform = sys.platform if platform is None else platform
+    out: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+    if not platform.startswith("win") and unix_lib_name:
+        found = ctypes.util.find_library(unix_lib_name)
+        if found:
+            p = Path(found)
+            if str(p) not in seen:
+                seen.add(str(p))
+                out.append(p)
+    return out
+
+
+def load_first_working_library(
+    cls,
+    candidates: list[Path],
+    display_name: str,
+    dll_label: str,
+    loader: Callable[[str], object] | None = None,
+    not_found_hint: str = "",
+):
+    """Try each existing candidate library in order; skip broken ones and report what loaded."""
+    if not candidates:
+        raise RtlSdrNotFound(
+            f"{dll_label} not found for {display_name}. {not_found_hint}".strip())
+    skipped: list[tuple[Path, str]] = []
+    last_exc: Exception | None = None
+    for cand in candidates:
+        if sys.platform.startswith("win") and hasattr(os, "add_dll_directory") \
+                and cand.parent.is_dir():
+            cls._dll_dir_handle = os.add_dll_directory(str(cand.parent))
+        try:
+            cdll = (loader or ctypes.CDLL)(str(cand))
+            return cls(cdll, cand, skipped_paths=skipped)
+        except OSError as exc:
+            msg = (f"Couldn't load {cand.name} ({exc}). Make sure it's the 64-bit (x64) build "
+                   "and its companion DLLs (such as libusb-1.0.dll) are in the same folder.")
+            skipped.append((cand, msg))
+            last_exc = RtlSdrError(msg)
+        except RtlSdrError as exc:
+            skipped.append((cand, str(exc)))
+            last_exc = exc
+    if len(skipped) == 1 and last_exc is not None:
+        raise last_exc
+    summary = "; ".join(f"{p} ({msg})" for p, msg in skipped)
+    raise RtlSdrError(
+        f"Found {len(skipped)} copies of {dll_label}, but none could be loaded: {summary}")
+
+
+def _check_freq_ranges(freq_hz: int, ranges: list[tuple[int, int]], label: str, hint: str = "") -> None:
+    hz = int(freq_hz)
+    for lo, hi in ranges:
+        if lo <= hz <= hi:
+            return
+    spans = ", ".join(f"{lo / 1e6:g}-{hi / 1e6:g} MHz" for lo, hi in ranges)
+    msg = f"{label} cannot tune to {hz / 1e6:.3f} MHz (hardware range: {spans})."
+    if hint:
+        msg += f" {hint}"
+    raise RtlSdrError(msg)
+
+
+# ---------------------------------------------------------------------------
+# 1. Airspy R2 / Mini (airspy.dll / libairspy)
+# ---------------------------------------------------------------------------
+
+AIRSPY_ENV_DLL = "ETHER_BROWSER_AIRSPY_DLL"
+AIRSPY_SAMPLE_FLOAT32_IQ = 0
+AIRSPY_SAMPLE_INT16_IQ = 2
+AIRSPY_FREQ_RANGES = [(24_000_000, 1_750_000_000)]
+
+
+class AirspyTransfer(ctypes.Structure):
+    _fields_ = [
+        ("device", ctypes.c_void_p),
+        ("ctx", ctypes.c_void_p),
+        ("samples", ctypes.c_void_p),
+        ("sample_count", ctypes.c_int),
+        ("dropped_samples", ctypes.c_uint64),
+        ("sample_type", ctypes.c_int),
+    ]
+
+
+AIRSPY_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(AirspyTransfer))
+
+_AIRSPY_SIGNATURES = {
+    "airspy_open": ([ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
+    "airspy_close": ([ctypes.c_void_p], ctypes.c_int),
+    "airspy_get_samplerates": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32], ctypes.c_int),
+    "airspy_set_samplerate": ([ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    "airspy_set_sample_type": ([ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
+    "airspy_set_freq": ([ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    "airspy_start_rx": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+    "airspy_stop_rx": ([ctypes.c_void_p], ctypes.c_int),
+    "airspy_is_streaming": ([ctypes.c_void_p], ctypes.c_int),
+}
+
+_AIRSPY_OPTIONAL = {
+    "airspy_list_devices": ([ctypes.POINTER(ctypes.c_uint64), ctypes.c_int], ctypes.c_int),
+    "airspy_open_sn": ([ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint64], ctypes.c_int),
+    "airspy_set_linearity_gain": ([ctypes.c_void_p, ctypes.c_uint8], ctypes.c_int),
+    "airspy_set_sensitivity_gain": ([ctypes.c_void_p, ctypes.c_uint8], ctypes.c_int),
+    "airspy_set_rf_bias": ([ctypes.c_void_p, ctypes.c_uint8], ctypes.c_int),
+    "airspy_board_id_read": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)], ctypes.c_int),
+    "airspy_board_id_name": ([ctypes.c_int], ctypes.c_char_p),
+}
+
+
+def airspy_library_names(platform: str | None = None) -> list[str]:
+    platform = sys.platform if platform is None else platform
+    if platform.startswith("win"):
+        return ["airspy.dll", "libairspy.dll"]
+    if platform == "darwin":
+        return ["libairspy.dylib", "libairspy.0.dylib"]
+    return ["libairspy.so.0", "libairspy.so"]
+
+
+def airspy_candidate_paths(saved_path: str | Path | None = None, **kw) -> list[Path]:
+    return backend_candidate_paths(
+        "airspy", airspy_library_names(kw.get("platform")),
+        AIRSPY_ENV_DLL, saved_path=saved_path, **kw)
+
+
+class AirspyLibrary:
+    """Direct ctypes wrapper for libairspy (Airspy R2 / Mini)."""
+
+    backend_id = "airspy"
+    experimental = True
+
+    def __init__(self, cdll, path: Path | None = None,
+                 skipped_paths: list[tuple[Path, str]] | None = None) -> None:
+        self.lib = cdll
+        self.path = path
+        self.skipped_paths = list(skipped_paths or [])
+        missing = []
+        for name, (argtypes, restype) in _AIRSPY_SIGNATURES.items():
+            fn = getattr(cdll, name, None)
+            if fn is None:
+                missing.append(name)
+                continue
+            fn.argtypes = argtypes
+            fn.restype = restype
+        if missing:
+            where = path.name if path else "airspy.dll"
+            raise RtlSdrError(f"{where} is missing {', '.join(missing)}. Use the official v1.0.10 release.")
+        for name, (argtypes, restype) in _AIRSPY_OPTIONAL.items():
+            fn = getattr(cdll, name, None)
+            if fn is not None:
+                fn.argtypes = argtypes
+                fn.restype = restype
+        self.has_list = getattr(cdll, "airspy_list_devices", None) is not None
+        self.has_open_sn = getattr(cdll, "airspy_open_sn", None) is not None
+        self.has_bias_tee = getattr(cdll, "airspy_set_rf_bias", None) is not None
+        self.has_linearity = getattr(cdll, "airspy_set_linearity_gain", None) is not None
+
+    @classmethod
+    def load(cls, path: str | os.PathLike | None = None,
+             loader: Callable[[str], object] | None = None,
+             saved_path: str | Path | None = None,
+             candidates_finder: Callable[[], list[Path]] | None = None) -> "AirspyLibrary":
+        if path is not None:
+            candidates = [Path(path)]
+        elif candidates_finder is not None:
+            candidates = list(candidates_finder())
+        else:
+            candidates = existing_backend_paths(
+                airspy_candidate_paths(saved_path=saved_path), unix_lib_name="airspy")
+        return load_first_working_library(
+            cls, candidates, "Airspy R2/Mini", "airspy.dll", loader=loader,
+            not_found_hint="Open SDR Setup to download the official Airspy v1.0.10 driver.")
+
+    def serials(self) -> list[int]:
+        if not self.has_list:
+            return []
+        buf = (ctypes.c_uint64 * 16)()
+        count = int(self.lib.airspy_list_devices(buf, 16))
+        if count <= 0:
+            return []
+        return [int(buf[i]) for i in range(min(count, 16))]
+
+    def device_count(self) -> int:
+        if self.has_list:
+            return len(self.serials())
+        handle = ctypes.c_void_p()
+        if int(self.lib.airspy_open(ctypes.byref(handle))) == 0 and handle.value:
+            self.lib.airspy_close(handle)
+            return 1
+        return 0
+
+    def device_name(self, index: int = 0) -> str:
+        sns = self.serials()
+        if 0 <= index < len(sns):
+            return f"Airspy R2/Mini (SN {sns[index]:016X})"
+        return "Airspy R2/Mini"
+
+    def open(self, index: int = 0) -> "AirspyDevice":
+        handle = ctypes.c_void_p()
+        sns = self.serials()
+        if self.has_open_sn and 0 <= index < len(sns):
+            ret = int(self.lib.airspy_open_sn(ctypes.byref(handle), sns[index]))
+        else:
+            ret = int(self.lib.airspy_open(ctypes.byref(handle)))
+        if ret != 0 or not handle.value:
+            raise RtlSdrError(
+                f"Couldn't open Airspy R2/Mini (error {ret}). Close other SDR apps "
+                "(SDR#, SDR++) and check the USB driver.")
+        return AirspyDevice(self, handle, index)
+
+
+class AirspyDevice:
+    experimental = True
+    supports_async = True
+    supports_ppm = False
+    supports_auto_gain = False
+    ppm_note = "Hardware ppm correction is not supported on Airspy R2/Mini."
+
+    def __init__(self, library: AirspyLibrary, handle: ctypes.c_void_p, index: int) -> None:
+        self._library = library
+        self._lib = library.lib
+        self._dev = handle
+        self.index = index
+        self._freq_hz = 100_000_000
+        self._out_rate = FS_IN
+        self._native_rate = 2_500_000
+        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+        self._bias_on = False
+        self._stop_evt = threading.Event()
+        self._streaming = False
+        self._gain_level = 12
+        self._sample_type = AIRSPY_SAMPLE_FLOAT32_IQ
+        self._lib.airspy_set_sample_type(self._dev, self._sample_type)
+
+    @property
+    def supports_bias_tee(self) -> bool:
+        return bool(self._library.has_bias_tee)
+
+    @property
+    def bias_tee_note(self) -> str:
+        if self.supports_bias_tee:
+            return "4.5 V RF bias-tee on Airspy R2/Mini."
+        return "This airspy.dll has no bias-tee support."
+
+    def _check(self, ret: int, what: str) -> None:
+        if ret != 0:
+            raise RtlSdrError(f"Airspy {what} failed (error {ret}).")
+
+    def available_sample_rates(self) -> list[int]:
+        count = ctypes.c_uint32(0)
+        if int(self._lib.airspy_get_samplerates(self._dev, ctypes.byref(count), 0)) != 0 or count.value == 0:
+            return [2_500_000]
+        arr = (ctypes.c_uint32 * count.value)()
+        if int(self._lib.airspy_get_samplerates(self._dev, arr, count.value)) != 0:
+            return [2_500_000]
+        return sorted(int(r) for r in arr if r > 0)
+
+    def set_sample_rate(self, hz: int) -> None:
+        self._out_rate = int(hz)
+        rates = self.available_sample_rates()
+        above = [r for r in rates if r >= self._out_rate]
+        chosen = above[0] if above else rates[-1]
+        self._check(int(self._lib.airspy_set_samplerate(self._dev, chosen)), "set sample rate")
+        self._native_rate = chosen
+        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+
+    def sample_rate(self) -> int:
+        return self._out_rate
+
+    def set_center_freq(self, hz: int) -> None:
+        _check_freq_ranges(
+            int(hz), AIRSPY_FREQ_RANGES, "Airspy R2/Mini",
+            "AM broadcast (530-1700 kHz) needs an HF-capable SDR (such as Airspy HF+ or SDRplay) "
+            "or an upconverter like SpyVerter.")
+        self._check(int(self._lib.airspy_set_freq(self._dev, int(hz))), "tune")
+        self._freq_hz = int(hz)
+
+    def center_freq(self) -> int:
+        return self._freq_hz
+
+    def set_bias_tee(self, on: bool) -> None:
+        if not self.supports_bias_tee:
+            raise RtlSdrError("This airspy.dll has no bias-tee support.")
+        self._check(int(self._lib.airspy_set_rf_bias(self._dev, 1 if on else 0)), "bias tee")
+        self._bias_on = bool(on)
+
+    def tuner_name(self) -> str:
+        name = "R820T2"
+        fn_read = getattr(self._lib, "airspy_board_id_read", None)
+        fn_name = getattr(self._lib, "airspy_board_id_name", None)
+        if fn_read is not None and fn_name is not None:
+            bid = ctypes.c_uint8(0)
+            if int(fn_read(self._dev, ctypes.byref(bid))) == 0:
+                raw = fn_name(int(bid.value))
+                if raw:
+                    name = raw.decode("utf-8", "replace")
+        return f"{name}, native {self._native_rate / 1e6:.2f} Msps (experimental)"
+
+    def tuner_gains_db(self) -> list[float]:
+        return [float(i) for i in range(22)]
+
+    def set_gain(self, auto: bool, gain_db: float = 12.0) -> float | None:
+        level = 12 if auto else max(0, min(21, int(round(float(gain_db)))))
+        if self._library.has_linearity:
+            self._check(int(self._lib.airspy_set_linearity_gain(self._dev, level)), "set gain")
+        self._gain_level = level
+        return None if auto else float(level)
+
+    def reset_buffer(self) -> None:
+        self._resampler.reset()
+
+    def _convert_transfer(self, transfer: AirspyTransfer) -> np.ndarray:
+        n = int(transfer.sample_count)
+        if n <= 0 or not transfer.samples:
+            return np.empty(0, dtype=np.complex64)
+        if transfer.sample_type == AIRSPY_SAMPLE_INT16_IQ:
+            raw = ctypes.string_at(transfer.samples, n * 4)
+            iq = iq_from_i16_interleaved(raw)
+        else:
+            raw = ctypes.string_at(transfer.samples, n * 8)
+            iq = iq_from_f32(raw)
+        return self._resampler.process(iq)
+
+    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
+                   buf_len: int = 262_144) -> None:
+        self._stop_evt.clear()
+        self._resampler.reset()
+
+        def _cb(transfer_ptr):
+            if self._stop_evt.is_set():
+                return 1
+            try:
+                iq = self._convert_transfer(transfer_ptr.contents)
+                if len(iq):
+                    callback(iq)
+            except Exception:
+                pass
+            return 0
+
+        self._cb_ref = AIRSPY_CB(_cb)
+        ret = int(self._lib.airspy_start_rx(self._dev, self._cb_ref, None))
+        if ret != 0:
+            raise RtlSdrError(f"Airspy failed to start streaming (error {ret}).")
+        self._streaming = True
+        try:
+            while not self._stop_evt.is_set():
+                if int(self._lib.airspy_is_streaming(self._dev)) <= 0:
+                    if not self._stop_evt.is_set():
+                        raise RtlSdrError("Airspy stopped streaming (device disconnected or USB error).")
+                    break
+                self._stop_evt.wait(0.05)
+        finally:
+            self._streaming = False
+            try:
+                self._lib.airspy_stop_rx(self._dev)
+            except Exception:
+                pass
+
+    def cancel_async(self) -> None:
+        self._stop_evt.set()
+        if self._streaming and self._dev and self._dev.value:
+            try:
+                self._lib.airspy_stop_rx(self._dev)
+            except Exception:
+                pass
+
+    def read_iq(self, num_samples: int) -> np.ndarray:
+        chunks: list[np.ndarray] = []
+        got = 0
+
+        def _collect(iq: np.ndarray) -> None:
+            nonlocal got
+            chunks.append(iq)
+            got += len(iq)
+            if got >= num_samples:
+                self.cancel_async()
+
+        self.read_async(_collect)
+        if not chunks:
+            return np.empty(0, dtype=np.complex64)
+        return np.concatenate(chunks)[:num_samples]
+
+    def close(self) -> None:
+        self.cancel_async()
+        if self._dev is not None and self._dev.value:
+            if self._bias_on:
+                try:
+                    self._lib.airspy_set_rf_bias(self._dev, 0)
+                except Exception:
+                    pass
+                self._bias_on = False
+            self._lib.airspy_close(self._dev)
+            self._dev = ctypes.c_void_p()
+
+
+# ---------------------------------------------------------------------------
+# 2. Airspy HF+ Dual Port / Discovery (airspyhf.dll / libairspyhf)
+# ---------------------------------------------------------------------------
+
+AIRSPYHF_ENV_DLL = "ETHER_BROWSER_AIRSPYHF_DLL"
+AIRSPYHF_FREQ_RANGES = [(9_000, 31_000_000), (60_000_000, 260_000_000)]
+
+
+class AirspyHfTransfer(ctypes.Structure):
+    _fields_ = [
+        ("device", ctypes.c_void_p),
+        ("ctx", ctypes.c_void_p),
+        ("samples", ctypes.c_void_p),
+        ("sample_count", ctypes.c_int),
+        ("dropped_samples", ctypes.c_uint64),
+    ]
+
+
+AIRSPYHF_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(AirspyHfTransfer))
+
+_AIRSPYHF_SIGNATURES = {
+    "airspyhf_list_devices": ([ctypes.POINTER(ctypes.c_uint64), ctypes.c_int], ctypes.c_int),
+    "airspyhf_open": ([ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
+    "airspyhf_close": ([ctypes.c_void_p], ctypes.c_int),
+    "airspyhf_get_samplerates": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32], ctypes.c_int),
+    "airspyhf_set_samplerate": ([ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    "airspyhf_set_freq": ([ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    "airspyhf_start": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+    "airspyhf_stop": ([ctypes.c_void_p], ctypes.c_int),
+    "airspyhf_is_streaming": ([ctypes.c_void_p], ctypes.c_int),
+}
+
+_AIRSPYHF_OPTIONAL = {
+    "airspyhf_open_sn": ([ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint64], ctypes.c_int),
+    "airspyhf_set_hf_agc": ([ctypes.c_void_p, ctypes.c_uint8], ctypes.c_int),
+    "airspyhf_set_hf_att": ([ctypes.c_void_p, ctypes.c_uint8], ctypes.c_int),
+    "airspyhf_set_hf_lna": ([ctypes.c_void_p, ctypes.c_uint8], ctypes.c_int),
+}
+
+
+def airspyhf_library_names(platform: str | None = None) -> list[str]:
+    platform = sys.platform if platform is None else platform
+    if platform.startswith("win"):
+        return ["airspyhf.dll", "libairspyhf.dll"]
+    if platform == "darwin":
+        return ["libairspyhf.dylib", "libairspyhf.0.dylib"]
+    return ["libairspyhf.so.0", "libairspyhf.so"]
+
+
+def airspyhf_candidate_paths(saved_path: str | Path | None = None, **kw) -> list[Path]:
+    return backend_candidate_paths(
+        "airspyhf", airspyhf_library_names(kw.get("platform")),
+        AIRSPYHF_ENV_DLL, saved_path=saved_path, **kw)
+
+
+class AirspyHfLibrary:
+    """Direct ctypes wrapper for libairspyhf (Airspy HF+ Dual Port / Discovery)."""
+
+    backend_id = "airspyhf"
+    experimental = True
+
+    def __init__(self, cdll, path: Path | None = None,
+                 skipped_paths: list[tuple[Path, str]] | None = None) -> None:
+        self.lib = cdll
+        self.path = path
+        self.skipped_paths = list(skipped_paths or [])
+        missing = []
+        for name, (argtypes, restype) in _AIRSPYHF_SIGNATURES.items():
+            fn = getattr(cdll, name, None)
+            if fn is None:
+                missing.append(name)
+                continue
+            fn.argtypes = argtypes
+            fn.restype = restype
+        if missing:
+            where = path.name if path else "airspyhf.dll"
+            raise RtlSdrError(f"{where} is missing {', '.join(missing)}.")
+        for name, (argtypes, restype) in _AIRSPYHF_OPTIONAL.items():
+            fn = getattr(cdll, name, None)
+            if fn is not None:
+                fn.argtypes = argtypes
+                fn.restype = restype
+        self.has_open_sn = getattr(cdll, "airspyhf_open_sn", None) is not None
+        self.has_agc = getattr(cdll, "airspyhf_set_hf_agc", None) is not None
+        self.has_att = getattr(cdll, "airspyhf_set_hf_att", None) is not None
+
+    @classmethod
+    def load(cls, path: str | os.PathLike | None = None,
+             loader: Callable[[str], object] | None = None,
+             saved_path: str | Path | None = None,
+             candidates_finder: Callable[[], list[Path]] | None = None) -> "AirspyHfLibrary":
+        if path is not None:
+            candidates = [Path(path)]
+        elif candidates_finder is not None:
+            candidates = list(candidates_finder())
+        else:
+            candidates = existing_backend_paths(
+                airspyhf_candidate_paths(saved_path=saved_path), unix_lib_name="airspyhf")
+        return load_first_working_library(
+            cls, candidates, "Airspy HF+", "airspyhf.dll", loader=loader,
+            not_found_hint="Choose an existing airspyhf.dll in SDR Setup (e.g. from SDR#).")
+
+    def serials(self) -> list[int]:
+        buf = (ctypes.c_uint64 * 16)()
+        count = int(self.lib.airspyhf_list_devices(buf, 16))
+        if count <= 0:
+            return []
+        return [int(buf[i]) for i in range(min(count, 16))]
+
+    def device_count(self) -> int:
+        return len(self.serials())
+
+    def device_name(self, index: int = 0) -> str:
+        sns = self.serials()
+        if 0 <= index < len(sns):
+            return f"Airspy HF+ (SN {sns[index]:016X})"
+        return "Airspy HF+"
+
+    def open(self, index: int = 0) -> "AirspyHfDevice":
+        handle = ctypes.c_void_p()
+        sns = self.serials()
+        if self.has_open_sn and 0 <= index < len(sns):
+            ret = int(self.lib.airspyhf_open_sn(ctypes.byref(handle), sns[index]))
+        else:
+            ret = int(self.lib.airspyhf_open(ctypes.byref(handle)))
+        if ret != 0 or not handle.value:
+            raise RtlSdrError(
+                f"Couldn't open Airspy HF+ (error {ret}). Close other SDR apps and check USB.")
+        return AirspyHfDevice(self, handle, index)
+
+
+class AirspyHfDevice:
+    experimental = True
+    supports_async = True
+    supports_bias_tee = False
+    supports_ppm = False
+    supports_auto_gain = True
+    bias_tee_note = "Airspy HF+ does not have a software-switched bias-tee."
+    ppm_note = "Hardware ppm correction is not used on Airspy HF+ (factory TCXO)."
+
+    def __init__(self, library: AirspyHfLibrary, handle: ctypes.c_void_p, index: int) -> None:
+        self._library = library
+        self._lib = library.lib
+        self._dev = handle
+        self.index = index
+        self._freq_hz = 1_000_000
+        self._out_rate = FS_IN
+        self._native_rate = 768_000
+        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+        self._stop_evt = threading.Event()
+        self._streaming = False
+
+    def _check(self, ret: int, what: str) -> None:
+        if ret != 0:
+            raise RtlSdrError(f"Airspy HF+ {what} failed (error {ret}).")
+
+    def available_sample_rates(self) -> list[int]:
+        count = ctypes.c_uint32(0)
+        if int(self._lib.airspyhf_get_samplerates(self._dev, ctypes.byref(count), 0)) != 0 or count.value == 0:
+            return [768_000]
+        arr = (ctypes.c_uint32 * count.value)()
+        if int(self._lib.airspyhf_get_samplerates(self._dev, arr, count.value)) != 0:
+            return [768_000]
+        return sorted(int(r) for r in arr if r > 0)
+
+    def set_sample_rate(self, hz: int) -> None:
+        self._out_rate = int(hz)
+        rates = self.available_sample_rates()
+        chosen = rates[-1]
+        self._check(int(self._lib.airspyhf_set_samplerate(self._dev, chosen)), "set sample rate")
+        self._native_rate = chosen
+        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+
+    def sample_rate(self) -> int:
+        return self._out_rate
+
+    def set_center_freq(self, hz: int) -> None:
+        _check_freq_ranges(int(hz), AIRSPYHF_FREQ_RANGES, "Airspy HF+")
+        self._check(int(self._lib.airspyhf_set_freq(self._dev, int(hz))), "tune")
+        self._freq_hz = int(hz)
+
+    def center_freq(self) -> int:
+        return self._freq_hz
+
+    def tuner_name(self) -> str:
+        return f"HF+ Discovery/Dual, native {self._native_rate / 1e3:.0f} ksps (experimental)"
+
+    def tuner_gains_db(self) -> list[float]:
+        return [float(i * 6) for i in range(9)]
+
+    def set_gain(self, auto: bool, gain_db: float = 48.0) -> float | None:
+        if auto:
+            if self._library.has_agc:
+                self._check(int(self._lib.airspyhf_set_hf_agc(self._dev, 1)), "auto gain")
+            return None
+        if self._library.has_agc:
+            self._check(int(self._lib.airspyhf_set_hf_agc(self._dev, 0)), "manual gain")
+        clamped = max(0.0, min(48.0, float(gain_db)))
+        att_step = max(0, min(8, int(round((48.0 - clamped) / 6.0))))
+        if self._library.has_att:
+            self._check(int(self._lib.airspyhf_set_hf_att(self._dev, att_step)), "set attenuation")
+        return float(48 - att_step * 6)
+
+    def reset_buffer(self) -> None:
+        self._resampler.reset()
+
+    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
+                   buf_len: int = 262_144) -> None:
+        self._stop_evt.clear()
+        self._resampler.reset()
+
+        def _cb(transfer_ptr):
+            if self._stop_evt.is_set():
+                return 1
+            try:
+                t = transfer_ptr.contents
+                n = int(t.sample_count)
+                if n > 0 and t.samples:
+                    raw = ctypes.string_at(t.samples, n * 8)
+                    iq = self._resampler.process(iq_from_f32(raw))
+                    if len(iq):
+                        callback(iq)
+            except Exception:
+                pass
+            return 0
+
+        self._cb_ref = AIRSPYHF_CB(_cb)
+        ret = int(self._lib.airspyhf_start(self._dev, self._cb_ref, None))
+        if ret != 0:
+            raise RtlSdrError(f"Airspy HF+ failed to start streaming (error {ret}).")
+        self._streaming = True
+        try:
+            while not self._stop_evt.is_set():
+                if int(self._lib.airspyhf_is_streaming(self._dev)) <= 0:
+                    if not self._stop_evt.is_set():
+                        raise RtlSdrError("Airspy HF+ stopped streaming (device disconnected or USB error).")
+                    break
+                self._stop_evt.wait(0.05)
+        finally:
+            self._streaming = False
+            try:
+                self._lib.airspyhf_stop(self._dev)
+            except Exception:
+                pass
+
+    def cancel_async(self) -> None:
+        self._stop_evt.set()
+        if self._streaming and self._dev and self._dev.value:
+            try:
+                self._lib.airspyhf_stop(self._dev)
+            except Exception:
+                pass
+
+    def read_iq(self, num_samples: int) -> np.ndarray:
+        chunks: list[np.ndarray] = []
+        got = 0
+
+        def _collect(iq: np.ndarray) -> None:
+            nonlocal got
+            chunks.append(iq)
+            got += len(iq)
+            if got >= num_samples:
+                self.cancel_async()
+
+        self.read_async(_collect)
+        if not chunks:
+            return np.empty(0, dtype=np.complex64)
+        return np.concatenate(chunks)[:num_samples]
+
+    def close(self) -> None:
+        self.cancel_async()
+        if self._dev is not None and self._dev.value:
+            self._lib.airspyhf_close(self._dev)
+            self._dev = ctypes.c_void_p()
+
+
+# ---------------------------------------------------------------------------
+# 3. HackRF One (hackrf.dll / libhackrf)
+# ---------------------------------------------------------------------------
+
+HACKRF_ENV_DLL = "ETHER_BROWSER_HACKRF_DLL"
+HACKRF_FREQ_RANGES = [(1_000_000, 6_000_000_000)]
+HACKRF_NATIVE_RATE = 2_000_000
+
+
+class HackRfTransfer(ctypes.Structure):
+    _fields_ = [
+        ("device", ctypes.c_void_p),
+        ("buffer", ctypes.c_void_p),
+        ("buffer_length", ctypes.c_int),
+        ("valid_length", ctypes.c_int),
+        ("rx_ctx", ctypes.c_void_p),
+        ("tx_ctx", ctypes.c_void_p),
+    ]
+
+
+class HackRfDeviceList(ctypes.Structure):
+    _fields_ = [
+        ("serial_numbers", ctypes.POINTER(ctypes.c_char_p)),
+        ("usb_board_ids", ctypes.POINTER(ctypes.c_int)),
+        ("usb_device_index", ctypes.POINTER(ctypes.c_int)),
+        ("devicecount", ctypes.c_int),
+        ("usb_devices", ctypes.c_void_p),
+        ("usb_devicecount", ctypes.c_int),
+    ]
+
+
+HACKRF_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(HackRfTransfer))
+
+_HACKRF_SIGNATURES = {
+    "hackrf_init": ([], ctypes.c_int),
+    "hackrf_exit": ([], ctypes.c_int),
+    "hackrf_device_list": ([], ctypes.POINTER(HackRfDeviceList)),
+    "hackrf_device_list_free": ([ctypes.POINTER(HackRfDeviceList)], None),
+    "hackrf_open": ([ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
+    "hackrf_close": ([ctypes.c_void_p], ctypes.c_int),
+    "hackrf_set_sample_rate": ([ctypes.c_void_p, ctypes.c_double], ctypes.c_int),
+    "hackrf_set_freq": ([ctypes.c_void_p, ctypes.c_uint64], ctypes.c_int),
+    "hackrf_set_lna_gain": ([ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    "hackrf_set_vga_gain": ([ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    "hackrf_set_amp_enable": ([ctypes.c_void_p, ctypes.c_uint8], ctypes.c_int),
+    "hackrf_start_rx": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+    "hackrf_stop_rx": ([ctypes.c_void_p], ctypes.c_int),
+    "hackrf_is_streaming": ([ctypes.c_void_p], ctypes.c_int),
+}
+
+_HACKRF_OPTIONAL = {
+    "hackrf_device_list_open": ([ctypes.POINTER(HackRfDeviceList), ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
+    "hackrf_set_antenna_enable": ([ctypes.c_void_p, ctypes.c_uint8], ctypes.c_int),
+}
+
+
+def hackrf_library_names(platform: str | None = None) -> list[str]:
+    platform = sys.platform if platform is None else platform
+    if platform.startswith("win"):
+        return ["hackrf.dll", "libhackrf.dll"]
+    if platform == "darwin":
+        return ["libhackrf.dylib", "libhackrf.0.dylib"]
+    return ["libhackrf.so.0", "libhackrf.so"]
+
+
+def hackrf_extra_dirs(platform: str | None = None) -> list[Path]:
+    platform = sys.platform if platform is None else platform
+    if not platform.startswith("win"):
+        return []
+    home = Path.home()
+    return [
+        home / "radioconda" / "Library" / "bin",
+        Path("C:/Program Files/PothosSDR/bin"),
+    ]
+
+
+def hackrf_candidate_paths(saved_path: str | Path | None = None, **kw) -> list[Path]:
+    return backend_candidate_paths(
+        "hackrf", hackrf_library_names(kw.get("platform")),
+        HACKRF_ENV_DLL, extra_dirs=hackrf_extra_dirs(kw.get("platform")),
+        saved_path=saved_path, **kw)
+
+
+def hackrf_split_gain(gain_db: float) -> tuple[int, int]:
+    """Map an overall gain (0..62 dB) into HackRF LNA (0..40, step 8) + VGA (0..62, step 2)."""
+    g = max(0, min(62, int(round(float(gain_db) / 2.0) * 2)))
+    lna = min(24, (g // 16) * 8)
+    vga = min(62, ((g - lna) // 2) * 2)
+    return lna, vga
+
+
+class HackRfLibrary:
+    """Direct ctypes wrapper for libhackrf (HackRF One)."""
+
+    backend_id = "hackrf"
+    experimental = True
+
+    def __init__(self, cdll, path: Path | None = None,
+                 skipped_paths: list[tuple[Path, str]] | None = None) -> None:
+        self.lib = cdll
+        self.path = path
+        self.skipped_paths = list(skipped_paths or [])
+        missing = []
+        for name, (argtypes, restype) in _HACKRF_SIGNATURES.items():
+            fn = getattr(cdll, name, None)
+            if fn is None:
+                missing.append(name)
+                continue
+            fn.argtypes = argtypes
+            fn.restype = restype
+        if missing:
+            where = path.name if path else "hackrf.dll"
+            raise RtlSdrError(f"{where} is missing {', '.join(missing)}.")
+        for name, (argtypes, restype) in _HACKRF_OPTIONAL.items():
+            fn = getattr(cdll, name, None)
+            if fn is not None:
+                fn.argtypes = argtypes
+                fn.restype = restype
+        self.has_list_open = getattr(cdll, "hackrf_device_list_open", None) is not None
+        self.has_bias_tee = getattr(cdll, "hackrf_set_antenna_enable", None) is not None
+        ret = int(self.lib.hackrf_init())
+        if ret != 0:
+            raise RtlSdrError(f"hackrf_init() failed (error {ret}).")
+
+    @classmethod
+    def load(cls, path: str | os.PathLike | None = None,
+             loader: Callable[[str], object] | None = None,
+             saved_path: str | Path | None = None,
+             candidates_finder: Callable[[], list[Path]] | None = None) -> "HackRfLibrary":
+        if path is not None:
+            candidates = [Path(path)]
+        elif candidates_finder is not None:
+            candidates = list(candidates_finder())
+        else:
+            candidates = existing_backend_paths(
+                hackrf_candidate_paths(saved_path=saved_path), unix_lib_name="hackrf")
+        return load_first_working_library(
+            cls, candidates, "HackRF One", "hackrf.dll", loader=loader,
+            not_found_hint="Install Radioconda or choose an existing hackrf.dll in SDR Setup.")
+
+    def _list_serials(self) -> list[str]:
+        dl = self.lib.hackrf_device_list()
+        if not dl:
+            return []
+        try:
+            count = int(dl.contents.devicecount)
+            out = []
+            for i in range(max(0, count)):
+                sn = dl.contents.serial_numbers[i] if dl.contents.serial_numbers else None
+                out.append(sn.decode("utf-8", "replace") if sn else f"#{i}")
+            return out
+        finally:
+            self.lib.hackrf_device_list_free(dl)
+
+    def device_count(self) -> int:
+        return len(self._list_serials())
+
+    def device_name(self, index: int = 0) -> str:
+        sns = self._list_serials()
+        if 0 <= index < len(sns):
+            return f"HackRF One (SN {sns[index]})"
+        return "HackRF One"
+
+    def open(self, index: int = 0) -> "HackRfDevice":
+        handle = ctypes.c_void_p()
+        if self.has_list_open and index > 0:
+            dl = self.lib.hackrf_device_list()
+            if not dl:
+                raise RtlSdrError("No HackRF One found.")
+            try:
+                ret = int(self.lib.hackrf_device_list_open(dl, index, ctypes.byref(handle)))
+            finally:
+                self.lib.hackrf_device_list_free(dl)
+        else:
+            ret = int(self.lib.hackrf_open(ctypes.byref(handle)))
+        if ret != 0 or not handle.value:
+            raise RtlSdrError(
+                f"Couldn't open HackRF One (error {ret}). Close other SDR apps and check WinUSB in Zadig.")
+        return HackRfDevice(self, handle, index)
+
+
+class HackRfDevice:
+    experimental = True
+    supports_async = True
+    supports_ppm = False
+    supports_auto_gain = False
+    ppm_note = "Hardware ppm correction is not supported on HackRF One."
+
+    def __init__(self, library: HackRfLibrary, handle: ctypes.c_void_p, index: int) -> None:
+        self._library = library
+        self._lib = library.lib
+        self._dev = handle
+        self.index = index
+        self._freq_hz = 100_000_000
+        self._out_rate = FS_IN
+        self._native_rate = HACKRF_NATIVE_RATE
+        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+        self._bias_on = False
+        self._stop_evt = threading.Event()
+        self._streaming = False
+        try:
+            self._lib.hackrf_set_amp_enable(self._dev, 0)
+        except Exception:
+            pass
+
+    @property
+    def supports_bias_tee(self) -> bool:
+        return bool(self._library.has_bias_tee)
+
+    @property
+    def bias_tee_note(self) -> str:
+        if self.supports_bias_tee:
+            return "3.3 V (50 mA max) antenna port power on HackRF One."
+        return "This hackrf.dll has no antenna power control."
+
+    def _check(self, ret: int, what: str) -> None:
+        if ret != 0:
+            raise RtlSdrError(f"HackRF One {what} failed (error {ret}).")
+
+    def set_sample_rate(self, hz: int) -> None:
+        self._out_rate = int(hz)
+        self._native_rate = max(HACKRF_NATIVE_RATE, self._out_rate)
+        self._check(int(self._lib.hackrf_set_sample_rate(self._dev, float(self._native_rate))),
+                    "set sample rate")
+        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+
+    def sample_rate(self) -> int:
+        return self._out_rate
+
+    def set_center_freq(self, hz: int) -> None:
+        _check_freq_ranges(
+            int(hz), HACKRF_FREQ_RANGES, "HackRF One",
+            "Lower AM broadcast stations below 1000 kHz are below HackRF One's 1 MHz floor.")
+        self._check(int(self._lib.hackrf_set_freq(self._dev, int(hz))), "tune")
+        self._freq_hz = int(hz)
+
+    def center_freq(self) -> int:
+        return self._freq_hz
+
+    def set_bias_tee(self, on: bool) -> None:
+        if not self.supports_bias_tee:
+            raise RtlSdrError("This hackrf.dll has no antenna power support.")
+        self._check(int(self._lib.hackrf_set_antenna_enable(self._dev, 1 if on else 0)), "antenna power")
+        self._bias_on = bool(on)
+
+    def tuner_name(self) -> str:
+        return f"MAX2837/RFFC5072, native {self._native_rate / 1e6:.2f} Msps (experimental)"
+
+    def tuner_gains_db(self) -> list[float]:
+        return [float(g) for g in range(0, 64, 2)]
+
+    def set_gain(self, auto: bool, gain_db: float = 36.0) -> float | None:
+        if auto:
+            lna, vga = 16, 20
+        else:
+            lna, vga = hackrf_split_gain(gain_db)
+        self._check(int(self._lib.hackrf_set_amp_enable(self._dev, 0)), "amp off")
+        self._check(int(self._lib.hackrf_set_lna_gain(self._dev, lna)), "LNA gain")
+        self._check(int(self._lib.hackrf_set_vga_gain(self._dev, vga)), "VGA gain")
+        return None if auto else float(lna + vga)
+
+    def reset_buffer(self) -> None:
+        self._resampler.reset()
+
+    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
+                   buf_len: int = 262_144) -> None:
+        self._stop_evt.clear()
+        self._resampler.reset()
+
+        def _cb(transfer_ptr):
+            if self._stop_evt.is_set():
+                return -1
+            try:
+                t = transfer_ptr.contents
+                n_bytes = int(t.valid_length)
+                if n_bytes > 0 and t.buffer:
+                    raw = ctypes.string_at(t.buffer, n_bytes)
+                    iq = self._resampler.process(iq_from_s8(raw))
+                    if len(iq):
+                        callback(iq)
+            except Exception:
+                pass
+            return 0
+
+        self._cb_ref = HACKRF_CB(_cb)
+        ret = int(self._lib.hackrf_start_rx(self._dev, self._cb_ref, None))
+        if ret != 0:
+            raise RtlSdrError(f"HackRF One failed to start streaming (error {ret}).")
+        self._streaming = True
+        try:
+            while not self._stop_evt.is_set():
+                if int(self._lib.hackrf_is_streaming(self._dev)) != 1:
+                    if not self._stop_evt.is_set():
+                        raise RtlSdrError("HackRF One stopped streaming (device disconnected or USB error).")
+                    break
+                self._stop_evt.wait(0.05)
+        finally:
+            self._streaming = False
+            try:
+                self._lib.hackrf_stop_rx(self._dev)
+            except Exception:
+                pass
+
+    def cancel_async(self) -> None:
+        self._stop_evt.set()
+        if self._streaming and self._dev and self._dev.value:
+            try:
+                self._lib.hackrf_stop_rx(self._dev)
+            except Exception:
+                pass
+
+    def read_iq(self, num_samples: int) -> np.ndarray:
+        chunks: list[np.ndarray] = []
+        got = 0
+
+        def _collect(iq: np.ndarray) -> None:
+            nonlocal got
+            chunks.append(iq)
+            got += len(iq)
+            if got >= num_samples:
+                self.cancel_async()
+
+        self.read_async(_collect)
+        if not chunks:
+            return np.empty(0, dtype=np.complex64)
+        return np.concatenate(chunks)[:num_samples]
+
+    def close(self) -> None:
+        self.cancel_async()
+        if self._dev is not None and self._dev.value:
+            if self._bias_on:
+                try:
+                    self._lib.hackrf_set_antenna_enable(self._dev, 0)
+                except Exception:
+                    pass
+                self._bias_on = False
+            self._lib.hackrf_close(self._dev)
+            self._dev = ctypes.c_void_p()
+
+
+# ---------------------------------------------------------------------------
+# 4. SDRplay RSP family (sdrplay_api.dll / libsdrplay_api — API v3)
+# ---------------------------------------------------------------------------
+
+SDRPLAY_ENV_DLL = "ETHER_BROWSER_SDRPLAY_DLL"
+SDRPLAY_FREQ_RANGES = [(1_000, 2_000_000_000)]
+SDRPLAY_NATIVE_RATE = 2_000_000
+SDRPLAY_EVENT_DEVICE_REMOVED = 4
+
+SDRPLAY_HW_NAMES = {
+    1: "RSP1",
+    255: "RSP1A",
+    6: "RSP1B",
+    2: "RSP2",
+    3: "RSPduo",
+    4: "RSPdx",
+    7: "RSPdx-R2",
+}
+
+SDRPLAY_UPDATE_DEV_FS = 0x00000001
+SDRPLAY_UPDATE_DEV_PPM = 0x00000002
+SDRPLAY_UPDATE_TUNER_GR = 0x00008000
+SDRPLAY_UPDATE_TUNER_FRF = 0x00020000
+SDRPLAY_UPDATE_TUNER_BW = 0x00040000
+SDRPLAY_UPDATE_TUNER_IF = 0x00080000
+SDRPLAY_UPDATE_CTRL_AGC = 0x00400000
+
+
+class SdrPlayDeviceT(ctypes.Structure):
+    _fields_ = [
+        ("SerNo", ctypes.c_char * 64),
+        ("hwVer", ctypes.c_ubyte),
+        ("tuner", ctypes.c_int),
+        ("rspDuoMode", ctypes.c_int),
+        ("valid", ctypes.c_ubyte),
+        ("rspDuoSampleFreq", ctypes.c_double),
+        ("dev", ctypes.c_void_p),
+    ]
+
+
+class SdrPlayFsFreqT(ctypes.Structure):
+    _fields_ = [
+        ("fsHz", ctypes.c_double),
+        ("syncUpdate", ctypes.c_ubyte),
+        ("reCal", ctypes.c_ubyte),
+    ]
+
+
+class SdrPlaySyncUpdateT(ctypes.Structure):
+    _fields_ = [("sampleNum", ctypes.c_uint), ("period", ctypes.c_uint)]
+
+
+class SdrPlayResetFlagsT(ctypes.Structure):
+    _fields_ = [
+        ("resetGainUpdate", ctypes.c_ubyte),
+        ("resetRfUpdate", ctypes.c_ubyte),
+        ("resetFsUpdate", ctypes.c_ubyte),
+    ]
+
+
+class SdrPlayDevParamsT(ctypes.Structure):
+    _fields_ = [
+        ("ppm", ctypes.c_double),
+        ("fsFreq", SdrPlayFsFreqT),
+        ("syncUpdate", SdrPlaySyncUpdateT),
+        ("resetFlags", SdrPlayResetFlagsT),
+        ("mode", ctypes.c_int),
+        ("samplesPerPkt", ctypes.c_uint),
+    ]
+
+
+class SdrPlayGainT(ctypes.Structure):
+    _fields_ = [
+        ("gRdB", ctypes.c_int),
+        ("LNAstate", ctypes.c_ubyte),
+        ("syncUpdate", ctypes.c_ubyte),
+        ("minGr", ctypes.c_int),
+        ("gainVals_curr", ctypes.c_float),
+        ("gainVals_max", ctypes.c_float),
+        ("gainVals_min", ctypes.c_float),
+    ]
+
+
+class SdrPlayRfFreqT(ctypes.Structure):
+    _fields_ = [("rfHz", ctypes.c_double), ("syncUpdate", ctypes.c_ubyte)]
+
+
+class SdrPlayDcOffsetTunerT(ctypes.Structure):
+    _fields_ = [
+        ("dcCal", ctypes.c_ubyte),
+        ("speedUp", ctypes.c_ubyte),
+        ("trackTime", ctypes.c_int),
+        ("refreshRateTime", ctypes.c_int),
+    ]
+
+
+class SdrPlayTunerParamsT(ctypes.Structure):
+    _fields_ = [
+        ("bwType", ctypes.c_int),
+        ("ifType", ctypes.c_int),
+        ("loMode", ctypes.c_int),
+        ("gain", SdrPlayGainT),
+        ("rfFreq", SdrPlayRfFreqT),
+        ("dcOffsetTuner", SdrPlayDcOffsetTunerT),
+    ]
+
+
+class SdrPlayDcOffsetCtrlT(ctypes.Structure):
+    _fields_ = [("DCenable", ctypes.c_ubyte), ("IQenable", ctypes.c_ubyte)]
+
+
+class SdrPlayDecimationT(ctypes.Structure):
+    _fields_ = [
+        ("enable", ctypes.c_ubyte),
+        ("decimationFactor", ctypes.c_ubyte),
+        ("wideBandSignal", ctypes.c_ubyte),
+    ]
+
+
+class SdrPlayAgcT(ctypes.Structure):
+    _fields_ = [
+        ("enable", ctypes.c_int),
+        ("setPoint_dBfs", ctypes.c_int),
+        ("attack_ms", ctypes.c_ushort),
+        ("decay_ms", ctypes.c_ushort),
+        ("decay_delay_ms", ctypes.c_ushort),
+        ("decay_threshold_dB", ctypes.c_ushort),
+        ("syncUpdate", ctypes.c_int),
+    ]
+
+
+class SdrPlayCtrlParamsT(ctypes.Structure):
+    _fields_ = [
+        ("dcOffset", SdrPlayDcOffsetCtrlT),
+        ("decimation", SdrPlayDecimationT),
+        ("agc", SdrPlayAgcT),
+        ("adsbMode", ctypes.c_int),
+    ]
+
+
+class SdrPlayRxChannelParamsT(ctypes.Structure):
+    _fields_ = [
+        ("tunerParams", SdrPlayTunerParamsT),
+        ("ctrlParams", SdrPlayCtrlParamsT),
+    ]
+
+
+class SdrPlayDeviceParamsT(ctypes.Structure):
+    _fields_ = [
+        ("devParams", ctypes.POINTER(SdrPlayDevParamsT)),
+        ("rxChannelA", ctypes.POINTER(SdrPlayRxChannelParamsT)),
+        ("rxChannelB", ctypes.POINTER(SdrPlayRxChannelParamsT)),
+    ]
+
+
+SDRPLAY_STREAM_CB = ctypes.CFUNCTYPE(
+    None,
+    ctypes.POINTER(ctypes.c_short),
+    ctypes.POINTER(ctypes.c_short),
+    ctypes.c_void_p,
+    ctypes.c_uint,
+    ctypes.c_uint,
+    ctypes.c_void_p,
+)
+SDRPLAY_EVENT_CB = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+)
+
+
+class SdrPlayCallbackFnsT(ctypes.Structure):
+    _fields_ = [
+        ("StreamACbFn", SDRPLAY_STREAM_CB),
+        ("StreamBCbFn", SDRPLAY_STREAM_CB),
+        ("EventCbFn", SDRPLAY_EVENT_CB),
+    ]
+
+
+_SDRPLAY_SIGNATURES = {
+    "sdrplay_api_Open": ([], ctypes.c_int),
+    "sdrplay_api_Close": ([], ctypes.c_int),
+    "sdrplay_api_ApiVersion": ([ctypes.POINTER(ctypes.c_float)], ctypes.c_int),
+    "sdrplay_api_LockDeviceApi": ([], ctypes.c_int),
+    "sdrplay_api_UnlockDeviceApi": ([], ctypes.c_int),
+    "sdrplay_api_GetDevices": ([ctypes.POINTER(SdrPlayDeviceT), ctypes.POINTER(ctypes.c_uint), ctypes.c_uint], ctypes.c_int),
+    "sdrplay_api_SelectDevice": ([ctypes.POINTER(SdrPlayDeviceT)], ctypes.c_int),
+    "sdrplay_api_ReleaseDevice": ([ctypes.POINTER(SdrPlayDeviceT)], ctypes.c_int),
+    "sdrplay_api_GetDeviceParams": ([ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(SdrPlayDeviceParamsT))], ctypes.c_int),
+    "sdrplay_api_Init": ([ctypes.c_void_p, ctypes.POINTER(SdrPlayCallbackFnsT), ctypes.c_void_p], ctypes.c_int),
+    "sdrplay_api_Uninit": ([ctypes.c_void_p], ctypes.c_int),
+    "sdrplay_api_Update": ([ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int),
+}
+
+
+def sdrplay_library_names(platform: str | None = None) -> list[str]:
+    platform = sys.platform if platform is None else platform
+    if platform.startswith("win"):
+        return ["sdrplay_api.dll"]
+    if platform == "darwin":
+        return ["libsdrplay_api.dylib"]
+    return ["libsdrplay_api.so.3", "libsdrplay_api.so"]
+
+
+def sdrplay_extra_dirs(platform: str | None = None) -> list[Path]:
+    platform = sys.platform if platform is None else platform
+    if not platform.startswith("win"):
+        return [Path("/usr/local/lib")]
+    return [
+        Path("C:/Program Files/SDRplay/API/x64"),
+        Path("C:/Program Files (x86)/SDRplay/API/x64"),
+    ]
+
+
+def sdrplay_candidate_paths(saved_path: str | Path | None = None, **kw) -> list[Path]:
+    return backend_candidate_paths(
+        "sdrplay", sdrplay_library_names(kw.get("platform")),
+        SDRPLAY_ENV_DLL, extra_dirs=sdrplay_extra_dirs(kw.get("platform")),
+        saved_path=saved_path, **kw)
+
+
+class SdrPlayLibrary:
+    """Direct ctypes wrapper for SDRplay Hardware API v3 (sdrplay_api.dll)."""
+
+    backend_id = "sdrplay"
+    experimental = True
+
+    def __init__(self, cdll, path: Path | None = None,
+                 skipped_paths: list[tuple[Path, str]] | None = None) -> None:
+        self.lib = cdll
+        self.path = path
+        self.skipped_paths = list(skipped_paths or [])
+        missing = []
+        for name, (argtypes, restype) in _SDRPLAY_SIGNATURES.items():
+            fn = getattr(cdll, name, None)
+            if fn is None:
+                missing.append(name)
+                continue
+            fn.argtypes = argtypes
+            fn.restype = restype
+        if missing:
+            where = path.name if path else "sdrplay_api.dll"
+            raise RtlSdrError(f"{where} is missing {', '.join(missing)}. Install SDRplay API v3.")
+        ret = int(self.lib.sdrplay_api_Open())
+        if ret != 0:
+            raise RtlSdrError(
+                f"Couldn't open SDRplay API service (error {ret}). Make sure the SDRplay API "
+                "v3 service is installed and running.")
+        ver = ctypes.c_float(0.0)
+        if int(self.lib.sdrplay_api_ApiVersion(ctypes.byref(ver))) == 0:
+            self.api_version = float(ver.value)
+            if self.api_version < 3.0 or self.api_version >= 4.0:
+                self.lib.sdrplay_api_Close()
+                raise RtlSdrError(
+                    f"Unsupported SDRplay API version {self.api_version:.2f} (API v3.x required).")
+        else:
+            self.api_version = 3.0
+
+    @classmethod
+    def load(cls, path: str | os.PathLike | None = None,
+             loader: Callable[[str], object] | None = None,
+             saved_path: str | Path | None = None,
+             candidates_finder: Callable[[], list[Path]] | None = None) -> "SdrPlayLibrary":
+        if path is not None:
+            candidates = [Path(path)]
+        elif candidates_finder is not None:
+            candidates = list(candidates_finder())
+        else:
+            candidates = existing_backend_paths(
+                sdrplay_candidate_paths(saved_path=saved_path), unix_lib_name="sdrplay_api")
+        return load_first_working_library(
+            cls, candidates, "SDRplay RSP", "sdrplay_api.dll", loader=loader,
+            not_found_hint="Install SDRplay Hardware API v3 from https://www.sdrplay.com/api/ .")
+
+    def _enumerate(self) -> list[SdrPlayDeviceT]:
+        arr = (SdrPlayDeviceT * 8)()
+        count = ctypes.c_uint(0)
+        self.lib.sdrplay_api_LockDeviceApi()
+        try:
+            ret = int(self.lib.sdrplay_api_GetDevices(arr, ctypes.byref(count), 8))
+        finally:
+            self.lib.sdrplay_api_UnlockDeviceApi()
+        if ret != 0:
+            return []
+        return [arr[i] for i in range(min(int(count.value), 8))]
+
+    def device_count(self) -> int:
+        return len(self._enumerate())
+
+    def device_name(self, index: int = 0) -> str:
+        devs = self._enumerate()
+        if 0 <= index < len(devs):
+            d = devs[index]
+            model = SDRPLAY_HW_NAMES.get(int(d.hwVer), f"RSP (hw {int(d.hwVer)})")
+            sn = d.SerNo.decode("utf-8", "replace").strip("\x00")
+            return f"SDRplay {model} (SN {sn})" if sn else f"SDRplay {model}"
+        return "SDRplay RSP"
+
+    def open(self, index: int = 0) -> "SdrPlayDevice":
+        devs = self._enumerate()
+        if index < 0 or index >= len(devs):
+            raise RtlSdrError("No SDRplay RSP device found.")
+        dev_struct = devs[index]
+        self.lib.sdrplay_api_LockDeviceApi()
+        try:
+            ret = int(self.lib.sdrplay_api_SelectDevice(ctypes.byref(dev_struct)))
+        finally:
+            self.lib.sdrplay_api_UnlockDeviceApi()
+        if ret != 0 or not dev_struct.dev:
+            raise RtlSdrError(
+                f"Couldn't select SDRplay device (error {ret}). Close SDRconnect/SDRuno and retry.")
+        return SdrPlayDevice(self, dev_struct, index)
+
+
+class SdrPlayDevice:
+    experimental = True
+    supports_async = True
+    supports_bias_tee = False
+    supports_ppm = True
+    supports_auto_gain = True
+    bias_tee_note = "SDRplay bias-tee control is model-specific and not enabled in Ether Browser yet."
+
+    def __init__(self, library: SdrPlayLibrary, dev_struct: SdrPlayDeviceT, index: int) -> None:
+        self._library = library
+        self._lib = library.lib
+        self._dev_struct = dev_struct
+        self._dev = dev_struct.dev
+        self.index = index
+        self._freq_hz = 100_000_000
+        self._out_rate = FS_IN
+        self._native_rate = SDRPLAY_NATIVE_RATE
+        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+        self._stop_evt = threading.Event()
+        self._removed_evt = threading.Event()
+        self._initialized = False
+        self._params_ptr = ctypes.POINTER(SdrPlayDeviceParamsT)()
+        ret = int(self._lib.sdrplay_api_GetDeviceParams(self._dev, ctypes.byref(self._params_ptr)))
+        if ret != 0 or not self._params_ptr:
+            self._lib.sdrplay_api_ReleaseDevice(ctypes.byref(self._dev_struct))
+            raise RtlSdrError(f"Couldn't read SDRplay device parameters (error {ret}).")
+
+    def _check(self, ret: int, what: str) -> None:
+        if ret != 0:
+            raise RtlSdrError(f"SDRplay {what} failed (error {ret}).")
+
+    def _update(self, reason: int, what: str) -> None:
+        if self._initialized:
+            self._check(int(self._lib.sdrplay_api_Update(self._dev, 1, reason, 0)), what)
+
+    def set_sample_rate(self, hz: int) -> None:
+        self._out_rate = int(hz)
+        self._native_rate = max(SDRPLAY_NATIVE_RATE, self._out_rate)
+        p = self._params_ptr.contents
+        if p.devParams:
+            p.devParams.contents.fsFreq.fsHz = float(self._native_rate)
+        if p.rxChannelA:
+            p.rxChannelA.contents.tunerParams.bwType = 1536
+            p.rxChannelA.contents.tunerParams.ifType = 0
+        self._update(SDRPLAY_UPDATE_DEV_FS | SDRPLAY_UPDATE_TUNER_BW | SDRPLAY_UPDATE_TUNER_IF,
+                     "set sample rate")
+        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+
+    def sample_rate(self) -> int:
+        return self._out_rate
+
+    def set_center_freq(self, hz: int) -> None:
+        _check_freq_ranges(int(hz), SDRPLAY_FREQ_RANGES, "SDRplay RSP")
+        p = self._params_ptr.contents
+        if p.rxChannelA:
+            p.rxChannelA.contents.tunerParams.rfFreq.rfHz = float(int(hz))
+        self._update(SDRPLAY_UPDATE_TUNER_FRF, "tune")
+        self._freq_hz = int(hz)
+
+    def center_freq(self) -> int:
+        return self._freq_hz
+
+    def set_freq_correction(self, ppm: int) -> None:
+        p = self._params_ptr.contents
+        if p.devParams:
+            p.devParams.contents.ppm = float(int(ppm))
+        self._update(SDRPLAY_UPDATE_DEV_PPM, "set ppm")
+
+    def tuner_name(self) -> str:
+        model = SDRPLAY_HW_NAMES.get(int(self._dev_struct.hwVer), "RSP")
+        return f"SDRplay {model}, API v{self._library.api_version:.2f} (experimental)"
+
+    def tuner_gains_db(self) -> list[float]:
+        return [float(g) for g in range(0, 42, 3)]
+
+    def set_gain(self, auto: bool, gain_db: float = 24.0) -> float | None:
+        p = self._params_ptr.contents
+        if not p.rxChannelA:
+            return None
+        ch = p.rxChannelA.contents
+        if auto:
+            ch.ctrlParams.agc.enable = 1
+            self._update(SDRPLAY_UPDATE_CTRL_AGC, "auto gain")
+            return None
+        ch.ctrlParams.agc.enable = 0
+        clamped = max(0.0, min(39.0, float(gain_db)))
+        gr = max(20, min(59, int(round(59.0 - clamped))))
+        ch.tunerParams.gain.gRdB = gr
+        self._update(SDRPLAY_UPDATE_CTRL_AGC | SDRPLAY_UPDATE_TUNER_GR, "manual gain")
+        return float(59 - gr)
+
+    def reset_buffer(self) -> None:
+        self._resampler.reset()
+
+    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
+                   buf_len: int = 262_144) -> None:
+        self._stop_evt.clear()
+        self._removed_evt.clear()
+        self._resampler.reset()
+
+        def _stream_a(xi, xq, _params, num_samples, _reset, _ctx):
+            if self._stop_evt.is_set() or num_samples <= 0:
+                return
+            try:
+                n = int(num_samples)
+                i_arr = np.ctypeslib.as_array(xi, shape=(n,))
+                q_arr = np.ctypeslib.as_array(xq, shape=(n,))
+                iq = self._resampler.process(iq_from_i16_split(i_arr, q_arr))
+                if len(iq):
+                    callback(iq)
+            except Exception:
+                pass
+
+        def _stream_b(_xi, _xq, _params, _num_samples, _reset, _ctx):
+            return
+
+        def _event(event_id, _tuner, _params, _ctx):
+            if int(event_id) == SDRPLAY_EVENT_DEVICE_REMOVED:
+                self._removed_evt.set()
+                self._stop_evt.set()
+
+        self._cb_struct = SdrPlayCallbackFnsT(
+            SDRPLAY_STREAM_CB(_stream_a),
+            SDRPLAY_STREAM_CB(_stream_b),
+            SDRPLAY_EVENT_CB(_event),
+        )
+        ret = int(self._lib.sdrplay_api_Init(self._dev, ctypes.byref(self._cb_struct), None))
+        if ret != 0:
+            raise RtlSdrError(f"SDRplay failed to start streaming (error {ret}).")
+        self._initialized = True
+        try:
+            while not self._stop_evt.is_set():
+                self._stop_evt.wait(0.05)
+            if self._removed_evt.is_set():
+                raise RtlSdrError("SDRplay device was disconnected.")
+        finally:
+            self._initialized = False
+            try:
+                self._lib.sdrplay_api_Uninit(self._dev)
+            except Exception:
+                pass
+
+    def cancel_async(self) -> None:
+        self._stop_evt.set()
+
+    def read_iq(self, num_samples: int) -> np.ndarray:
+        chunks: list[np.ndarray] = []
+        got = 0
+
+        def _collect(iq: np.ndarray) -> None:
+            nonlocal got
+            chunks.append(iq)
+            got += len(iq)
+            if got >= num_samples:
+                self.cancel_async()
+
+        self.read_async(_collect)
+        if not chunks:
+            return np.empty(0, dtype=np.complex64)
+        return np.concatenate(chunks)[:num_samples]
+
+    def close(self) -> None:
+        self.cancel_async()
+        if self._dev:
+            try:
+                if self._initialized:
+                    self._lib.sdrplay_api_Uninit(self._dev)
+                    self._initialized = False
+            except Exception:
+                pass
+            try:
+                self._lib.sdrplay_api_ReleaseDevice(ctypes.byref(self._dev_struct))
+            except Exception:
+                pass
+            self._dev = None

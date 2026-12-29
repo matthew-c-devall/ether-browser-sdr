@@ -1,0 +1,944 @@
+"""v3.8.8 (Part B): Multi-SDR backends, fallback DLL loading, resampler, and SDR Setup tests."""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import struct
+import threading
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+from modules import driver_install as di
+from modules import rtlsdr_source as rs
+from modules import sdr_backends as sb
+from modules import sdr_devices as sd
+from modules.settings import Settings
+from modules.wbfm import FS_IN
+
+
+def _fake_pe(machine: int = 0x8664) -> bytes:
+    """Minimal valid Windows PE header (x64 = 0x8664, x86 = 0x14C)."""
+    buf = bytearray(0x80)
+    buf[0:2] = b"MZ"
+    buf[0x3C:0x40] = (0x40).to_bytes(4, "little")
+    buf[0x40:0x44] = b"PE\0\0"
+    buf[0x44:0x46] = machine.to_bytes(2, "little")
+    return bytes(buf)
+
+
+class _FakeSettings:
+    def __init__(self, **initial) -> None:
+        self.data = dict(initial)
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def set(self, key, value):
+        self.data[key] = value
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Fake C libraries for Airspy R2/Mini, Airspy HF+, HackRF One, and SDRplay
+# ---------------------------------------------------------------------------
+
+
+
+class _CFunc:
+    def __init__(self, fn):
+        self._fn = fn
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+
+class _FakeCDLLBase:
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+
+    def _wrap_c_methods(self):
+        for name in dir(self):
+            if name.startswith("_"):
+                continue
+            val = getattr(self, name)
+            if callable(val) and not isinstance(val, _CFunc):
+                setattr(self, name, _CFunc(val))
+
+
+class _FakeAirspyCDLL(_FakeCDLLBase):
+    def __init__(self, count: int = 1, open_ret: int = 0, rates=(2_500_000, 10_000_000),
+                 unplug_after_chunks: int | None = None) -> None:
+        self.count = count
+        self.open_ret = open_ret
+        self.rates = list(rates)
+        self.unplug_after_chunks = unplug_after_chunks
+        self.freq = 0
+        self.rate = 0
+        self.gain = -1
+        self.bias = 0
+        self.streaming = False
+        self.closed = False
+        self._thread: threading.Thread | None = None
+        self._wrap_c_methods()
+
+    def airspy_list_devices(self, buf, max_count):
+        n = min(self.count, max_count)
+        for i in range(n):
+            buf[i] = 0x1122334455667780 + i
+        return n
+
+    def airspy_open_sn(self, handle_ptr, sn):
+        if self.open_ret != 0:
+            return self.open_ret
+        handle_ptr._obj.value = 0xA101
+        return 0
+
+    def airspy_open(self, handle_ptr):
+        return self.airspy_open_sn(handle_ptr, 0)
+
+    def airspy_close(self, dev):
+        self.closed = True
+        self.streaming = False
+        return 0
+
+    def airspy_get_samplerates(self, dev, buf_ptr, length):
+        if length == 0:
+            buf_ptr._obj.value = len(self.rates)
+            return 0
+        for i, r in enumerate(self.rates[:length]):
+            buf_ptr[i] = r
+        return 0
+
+    def airspy_set_samplerate(self, dev, rate):
+        self.rate = int(rate)
+        return 0
+
+    def airspy_set_sample_type(self, dev, stype):
+        return 0
+
+    def airspy_set_freq(self, dev, hz):
+        self.freq = int(hz)
+        return 0
+
+    def airspy_set_linearity_gain(self, dev, val):
+        self.gain = int(val)
+        return 0
+
+    def airspy_set_rf_bias(self, dev, val):
+        self.bias = int(val)
+        return 0
+
+    def airspy_board_id_read(self, dev, out_ptr):
+        out_ptr._obj.value = 0
+        return 0
+
+    def airspy_board_id_name(self, bid):
+        return b"AIRSPY"
+
+    def airspy_is_streaming(self, dev):
+        return 1 if self.streaming else 0
+
+    def airspy_start_rx(self, dev, cb, ctx):
+        self.streaming = True
+
+        def _feed():
+            n = 2048
+            iq = (np.ones(n * 2, dtype=np.float32) * 0.25)
+            buf = iq.ctypes.data
+            sent = 0
+            while self.streaming:
+                tr = sb.AirspyTransfer(
+                    device=dev, ctx=None, samples=buf,
+                    sample_count=n, dropped_samples=0,
+                    sample_type=sb.AIRSPY_SAMPLE_FLOAT32_IQ,
+                )
+                if cb(ctypes.byref(tr)) != 0:
+                    break
+                sent += 1
+                if self.unplug_after_chunks is not None and sent >= self.unplug_after_chunks:
+                    self.streaming = False
+                    break
+                time.sleep(0.005)
+
+        self._thread = threading.Thread(target=_feed, daemon=True)
+        self._thread.start()
+        return 0
+
+    def airspy_stop_rx(self, dev):
+        self.streaming = False
+        if self._thread is not None:
+            self._thread.join(1.0)
+        return 0
+
+
+class _FakeAirspyHfCDLL(_FakeCDLLBase):
+    def __init__(self, count: int = 1, open_ret: int = 0, rates=(768_000, 384_000),
+                 unplug_after_chunks: int | None = None) -> None:
+        self.count = count
+        self.open_ret = open_ret
+        self.rates = list(rates)
+        self.unplug_after_chunks = unplug_after_chunks
+        self.freq = 0
+        self.rate = 0
+        self.agc = -1
+        self.att = -1
+        self.streaming = False
+        self.closed = False
+        self._thread: threading.Thread | None = None
+        self._wrap_c_methods()
+
+    def airspyhf_list_devices(self, buf, max_count):
+        n = min(self.count, max_count)
+        for i in range(n):
+            buf[i] = 0x2233445566778800 + i
+        return n
+
+    def airspyhf_open_sn(self, handle_ptr, sn):
+        if self.open_ret != 0:
+            return self.open_ret
+        handle_ptr._obj.value = 0xB201
+        return 0
+
+    def airspyhf_open(self, handle_ptr):
+        return self.airspyhf_open_sn(handle_ptr, 0)
+
+    def airspyhf_close(self, dev):
+        self.closed = True
+        self.streaming = False
+        return 0
+
+    def airspyhf_get_samplerates(self, dev, buf_ptr, length):
+        if length == 0:
+            buf_ptr._obj.value = len(self.rates)
+            return 0
+        for i, r in enumerate(self.rates[:length]):
+            buf_ptr[i] = r
+        return 0
+
+    def airspyhf_set_samplerate(self, dev, rate):
+        self.rate = int(rate)
+        return 0
+
+    def airspyhf_set_freq(self, dev, hz):
+        self.freq = int(hz)
+        return 0
+
+    def airspyhf_set_hf_agc(self, dev, val):
+        self.agc = int(val)
+        return 0
+
+    def airspyhf_set_hf_att(self, dev, val):
+        self.att = int(val)
+        return 0
+
+    def airspyhf_is_streaming(self, dev):
+        return 1 if self.streaming else 0
+
+    def airspyhf_start(self, dev, cb, ctx):
+        self.streaming = True
+
+        def _feed():
+            n = 1024
+            iq = (np.ones(n * 2, dtype=np.float32) * 0.5)
+            buf = iq.ctypes.data
+            sent = 0
+            while self.streaming:
+                tr = sb.AirspyHfTransfer(
+                    device=dev, ctx=None, samples=buf,
+                    sample_count=n, dropped_samples=0,
+                )
+                if cb(ctypes.byref(tr)) != 0:
+                    break
+                sent += 1
+                if self.unplug_after_chunks is not None and sent >= self.unplug_after_chunks:
+                    self.streaming = False
+                    break
+                time.sleep(0.005)
+
+        self._thread = threading.Thread(target=_feed, daemon=True)
+        self._thread.start()
+        return 0
+
+    def airspyhf_stop(self, dev):
+        self.streaming = False
+        if self._thread is not None:
+            self._thread.join(1.0)
+        return 0
+
+
+class _FakeHackRfCDLL(_FakeCDLLBase):
+    def __init__(self, count: int = 1, open_ret: int = 0,
+                 unplug_after_chunks: int | None = None) -> None:
+        self.count = count
+        self.open_ret = open_ret
+        self.unplug_after_chunks = unplug_after_chunks
+        self.freq = 0
+        self.rate = 0.0
+        self.lna = -1
+        self.vga = -1
+        self.amp = -1
+        self.bias = 0
+        self.streaming = False
+        self.closed = False
+        self._thread: threading.Thread | None = None
+        self._wrap_c_methods()
+
+    def hackrf_init(self):
+        return 0
+
+    def hackrf_exit(self):
+        return 0
+
+    def hackrf_device_list(self):
+        sns = (ctypes.c_char_p * max(1, self.count))()
+        for i in range(self.count):
+            sns[i] = f"000000000000000{i}".encode("ascii")
+        dl = sb.HackRfDeviceList(
+            serial_numbers=sns, usb_board_ids=None, usb_device_index=None,
+            devicecount=self.count, usb_devices=None, usb_devicecount=self.count,
+        )
+        self._keep_sns = sns
+        self._keep_dl = dl
+        return ctypes.pointer(dl)
+
+    def hackrf_device_list_free(self, dl):
+        return None
+
+    def hackrf_open(self, handle_ptr):
+        if self.open_ret != 0:
+            return self.open_ret
+        handle_ptr._obj.value = 0xC301
+        return 0
+
+    def hackrf_close(self, dev):
+        self.closed = True
+        self.streaming = False
+        return 0
+
+    def hackrf_set_sample_rate(self, dev, rate):
+        self.rate = float(rate)
+        return 0
+
+    def hackrf_set_freq(self, dev, hz):
+        self.freq = int(hz)
+        return 0
+
+    def hackrf_set_lna_gain(self, dev, val):
+        self.lna = int(val)
+        return 0
+
+    def hackrf_set_vga_gain(self, dev, val):
+        self.vga = int(val)
+        return 0
+
+    def hackrf_set_amp_enable(self, dev, val):
+        self.amp = int(val)
+        return 0
+
+    def hackrf_set_antenna_enable(self, dev, val):
+        self.bias = int(val)
+        return 0
+
+    def hackrf_is_streaming(self, dev):
+        return 1 if self.streaming else 0
+
+    def hackrf_start_rx(self, dev, cb, ctx):
+        self.streaming = True
+
+        def _feed():
+            raw = (np.ones(4096, dtype=np.int8) * 32)
+            sent = 0
+            while self.streaming:
+                tr = sb.HackRfTransfer(
+                    device=dev, buffer=raw.ctypes.data,
+                    buffer_length=len(raw), valid_length=len(raw),
+                    rx_ctx=None, tx_ctx=None,
+                )
+                if cb(ctypes.byref(tr)) != 0:
+                    break
+                sent += 1
+                if self.unplug_after_chunks is not None and sent >= self.unplug_after_chunks:
+                    self.streaming = False
+                    break
+                time.sleep(0.005)
+
+        self._thread = threading.Thread(target=_feed, daemon=True)
+        self._thread.start()
+        return 0
+
+    def hackrf_stop_rx(self, dev):
+        self.streaming = False
+        if self._thread is not None:
+            self._thread.join(1.0)
+        return 0
+
+
+class _FakeSdrPlayCDLL(_FakeCDLLBase):
+    def __init__(self, count: int = 1, select_ret: int = 0, api_ver: float = 3.15,
+                 unplug_after_chunks: int | None = None) -> None:
+        self.count = count
+        self.select_ret = select_ret
+        self.api_ver = api_ver
+        self.unplug_after_chunks = unplug_after_chunks
+        self.dev_params = sb.SdrPlayDevParamsT()
+        self.rx_a = sb.SdrPlayRxChannelParamsT()
+        self.params = sb.SdrPlayDeviceParamsT(
+            devParams=ctypes.pointer(self.dev_params),
+            rxChannelA=ctypes.pointer(self.rx_a),
+            rxChannelB=None,
+        )
+        self.updates: list[int] = []
+        self.released = False
+        self.streaming = False
+        self._thread: threading.Thread | None = None
+        self._wrap_c_methods()
+
+    def sdrplay_api_Open(self):
+        return 0
+
+    def sdrplay_api_Close(self):
+        return 0
+
+    def sdrplay_api_ApiVersion(self, ver_ptr):
+        ver_ptr._obj.value = self.api_ver
+        return 0
+
+    def sdrplay_api_LockDeviceApi(self):
+        return 0
+
+    def sdrplay_api_UnlockDeviceApi(self):
+        return 0
+
+    def sdrplay_api_GetDevices(self, arr, count_ptr, max_devs):
+        n = min(self.count, max_devs)
+        for i in range(n):
+            arr[i].SerNo = f"200102030{i}".encode("ascii")
+            arr[i].hwVer = 255  # RSP1A
+            arr[i].valid = 1
+        count_ptr._obj.value = n
+        return 0
+
+    def sdrplay_api_SelectDevice(self, dev_ptr):
+        if self.select_ret != 0:
+            return self.select_ret
+        dev_ptr._obj.dev = 0xD401
+        return 0
+
+    def sdrplay_api_ReleaseDevice(self, dev_ptr):
+        self.released = True
+        return 0
+
+    def sdrplay_api_GetDeviceParams(self, dev, params_ptr):
+        params_ptr._obj.contents = self.params
+        return 0
+
+    def sdrplay_api_Update(self, dev, tuner, reason, ext):
+        self.updates.append(int(reason))
+        return 0
+
+    def sdrplay_api_Init(self, dev, cbs_ptr, ctx):
+        cbs = cbs_ptr._obj
+        self.streaming = True
+
+        def _feed():
+            n = 1024
+            xi = (ctypes.c_short * n)(*([8192] * n))
+            xq = (ctypes.c_short * n)(*([-4096] * n))
+            sent = 0
+            while self.streaming:
+                cbs.StreamACbFn(xi, xq, None, n, 0, None)
+                sent += 1
+                if self.unplug_after_chunks is not None and sent >= self.unplug_after_chunks:
+                    self.streaming = False
+                    cbs.EventCbFn(sb.SDRPLAY_EVENT_DEVICE_REMOVED, 1, None, None)
+                    break
+                time.sleep(0.005)
+
+        self._thread = threading.Thread(target=_feed, daemon=True)
+        self._thread.start()
+        return 0
+
+    def sdrplay_api_Uninit(self, dev):
+        self.streaming = False
+        if self._thread is not None:
+            self._thread.join(1.0)
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# 1. Part A gap fix: fallback across multiple candidate rtlsdr.dll copies
+# ---------------------------------------------------------------------------
+
+
+class FallbackLoadTests(unittest.TestCase):
+    def test_rtlsdr_skips_broken_earlier_copy_and_uses_later_copy(self):
+        from tests.fakes import FakeCDLL
+        bad = Path("/tmp/fake_bad_rtlsdr.dll")
+        good = Path("/tmp/fake_good_rtlsdr.dll")
+        calls = []
+
+        def fake_loader(p):
+            calls.append(p)
+            if p == str(bad):
+                raise OSError("bad image (32-bit)")
+            return FakeCDLL()
+
+        lib = rs.RtlSdrLibrary.load(
+            loader=fake_loader,
+            candidates_finder=lambda: [bad, good],
+        )
+        self.assertEqual(calls, [str(bad), str(good)])
+        self.assertEqual(lib.path, good)
+        self.assertEqual(len(lib.skipped_paths), 1)
+        self.assertEqual(lib.skipped_paths[0][0], bad)
+
+        res = sd.RtlSdrBackend(
+            loader=fake_loader,
+            candidates_finder=lambda: [bad, good],
+        ).probe()
+        self.assertEqual(res.state, sd.READY)
+        self.assertEqual(res.library_path, good)
+        self.assertIn(str(good), res.detail)
+        self.assertIn("Skipped earlier copies", res.detail)
+
+    def test_rtlsdr_all_copies_fail_reports_all(self):
+        bad1 = Path("/tmp/bad1_rtlsdr.dll")
+        bad2 = Path("/tmp/bad2_rtlsdr.dll")
+
+        def fail_loader(p):
+            raise OSError(f"cannot load {p}")
+
+        with self.assertRaises(rs.RtlSdrError) as ctx:
+            rs.RtlSdrLibrary.load(loader=fail_loader, candidates_finder=lambda: [bad1, bad2])
+        self.assertIn("Found 2 copies", str(ctx.exception))
+        self.assertIn("bad1_rtlsdr.dll", str(ctx.exception))
+        self.assertIn("bad2_rtlsdr.dll", str(ctx.exception))
+
+
+# ---------------------------------------------------------------------------
+# 2. Sample format conversions & StreamingResampler
+# ---------------------------------------------------------------------------
+
+
+class SampleAndResamplerTests(unittest.TestCase):
+    def test_iq_from_f32(self):
+        raw = np.array([0.5, -0.25, -1.0, 0.75], dtype=np.float32).tobytes()
+        iq = sb.iq_from_f32(raw)
+        self.assertEqual(iq.dtype, np.complex64)
+        np.testing.assert_allclose(iq, [0.5 - 0.25j, -1.0 + 0.75j], atol=1e-6)
+
+    def test_iq_from_s8(self):
+        raw = np.array([64, -64, 127, -128], dtype=np.int8).tobytes()
+        iq = sb.iq_from_s8(raw)
+        self.assertEqual(iq.dtype, np.complex64)
+        np.testing.assert_allclose(iq[0], 0.5 - 0.5j, atol=1e-5)
+        np.testing.assert_allclose(iq[1], 127 / 128 - 1.0j, atol=1e-5)
+
+    def test_iq_from_i16_split(self):
+        xi = np.array([16384, -32768], dtype=np.int16)
+        xq = np.array([-8192, 0], dtype=np.int16)
+        iq = sb.iq_from_i16_split(xi, xq)
+        self.assertEqual(iq.dtype, np.complex64)
+        np.testing.assert_allclose(iq, [0.5 - 0.25j, -1.0 + 0.0j], atol=1e-5)
+
+    def test_resampler_downsample_and_upsample(self):
+        # Downsample 2.5 Msps -> 1.92 Msps (Airspy R2)
+        r_down = sb.StreamingResampler(2_500_000, FS_IN)
+        t = np.arange(25_000, dtype=np.float64) / 2_500_000
+        tone = np.exp(2j * np.pi * 100_000 * t).astype(np.complex64)
+        out = np.concatenate([r_down.process(tone[:12_500]), r_down.process(tone[12_500:])])
+        expected_n = int(round(25_000 * FS_IN / 2_500_000))
+        self.assertAlmostEqual(len(out), expected_n, delta=5)
+        self.assertEqual(out.dtype, np.complex64)
+
+        # Upsample 768 ksps -> 1.92 Msps (Airspy HF+)
+        r_up = sb.StreamingResampler(768_000, FS_IN)
+        x = np.ones(7680, dtype=np.complex64) * (0.3 + 0.4j)
+        out_up = r_up.process(x)
+        self.assertAlmostEqual(len(out_up), 19_200, delta=5)
+        np.testing.assert_allclose(out_up[10:-10], 0.3 + 0.4j, atol=1e-4)
+
+        # Passthrough
+        r_pass = sb.StreamingResampler(FS_IN, FS_IN)
+        self.assertTrue(r_pass.passthrough)
+        self.assertIs(r_pass.process(x), x)
+
+
+# ---------------------------------------------------------------------------
+# 3. Non-RTL backend tests (states, tuning limits, gain, streaming, unplug)
+# ---------------------------------------------------------------------------
+
+
+class AirspyBackendTests(unittest.TestCase):
+    def test_all_five_states(self):
+        self.assertEqual(sd.AirspyBackend(candidates_finder=lambda: []).probe().state, sd.DRIVER_MISSING)
+        self.assertEqual(
+            sd.AirspyBackend(
+                candidates_finder=lambda: [Path("/tmp/a.dll")],
+                loader=lambda _p: (_ for _ in ()).throw(OSError("bad")),
+            ).probe().state,
+            sd.DRIVER_LOAD_FAILED,
+        )
+        self.assertEqual(
+            sd.AirspyBackend(
+                candidates_finder=lambda: [Path("/tmp/a.dll")],
+                loader=lambda _p: _FakeAirspyCDLL(count=0),
+            ).probe().state,
+            sd.NO_DEVICE,
+        )
+        self.assertEqual(
+            sd.AirspyBackend(
+                candidates_finder=lambda: [Path("/tmp/a.dll")],
+                loader=lambda _p: _FakeAirspyCDLL(count=1, open_ret=-1000),
+            ).probe().state,
+            sd.OPEN_FAILED,
+        )
+        res = sd.AirspyBackend(
+            candidates_finder=lambda: [Path("/tmp/a.dll")],
+            loader=lambda _p: _FakeAirspyCDLL(count=1),
+        ).probe()
+        self.assertEqual(res.state, sd.READY)
+        self.assertTrue(res.experimental)
+
+    def test_tuning_gain_bias_stream_and_unplug(self):
+        fake = _FakeAirspyCDLL(count=1)
+        lib = sb.AirspyLibrary(fake, Path("/tmp/airspy.dll"))
+        dev = lib.open(0)
+        dev.set_sample_rate(FS_IN)
+        self.assertEqual(fake.rate, 2_500_000)
+        self.assertEqual(dev.sample_rate(), FS_IN)
+        # FM works, AM below 24 MHz fails honestly
+        dev.set_center_freq(97_900_000)
+        self.assertEqual(fake.freq, 97_900_000)
+        with self.assertRaises(rs.RtlSdrError) as ctx:
+            dev.set_center_freq(1_090_000)
+        self.assertIn("24", str(ctx.exception))
+        # Gain & bias-tee
+        self.assertEqual(dev.set_gain(False, 15.0), 15.0)
+        self.assertEqual(fake.gain, 15)
+        self.assertIsNone(dev.set_gain(True, 0.0))
+        self.assertEqual(fake.gain, 12)
+        self.assertTrue(dev.supports_bias_tee)
+        self.assertFalse(dev.supports_ppm)
+        dev.set_bias_tee(True)
+        self.assertEqual(fake.bias, 1)
+        # Streaming
+        iq = dev.read_iq(1024)
+        self.assertEqual(len(iq), 1024)
+        self.assertEqual(iq.dtype, np.complex64)
+        dev.close()
+        self.assertEqual(fake.bias, 0)  # safety: bias-tee off on close
+
+        # Unplugging raises RtlSdrError
+        unplug_fake = _FakeAirspyCDLL(count=1, unplug_after_chunks=2)
+        dev2 = sb.AirspyLibrary(unplug_fake, Path("/tmp/airspy.dll")).open(0)
+        chunks = []
+        with self.assertRaises(rs.RtlSdrError):
+            dev2.read_async(chunks.append)
+        self.assertGreaterEqual(len(chunks), 1)
+        dev2.close()
+
+
+class AirspyHfBackendTests(unittest.TestCase):
+    def test_states_tuning_gain_stream_unplug(self):
+        self.assertEqual(sd.AirspyHfBackend(candidates_finder=lambda: []).probe().state, sd.DRIVER_MISSING)
+        res = sd.AirspyHfBackend(
+            candidates_finder=lambda: [Path("/tmp/hf.dll")],
+            loader=lambda _p: _FakeAirspyHfCDLL(count=1),
+        ).probe()
+        self.assertEqual(res.state, sd.READY)
+        self.assertTrue(res.experimental)
+
+        fake = _FakeAirspyHfCDLL(count=1)
+        dev = sb.AirspyHfLibrary(fake, Path("/tmp/hf.dll")).open(0)
+        dev.set_sample_rate(FS_IN)
+        self.assertEqual(fake.rate, 768_000)
+        # Both AM and FM work; 45 MHz gap fails
+        dev.set_center_freq(1_090_000)
+        dev.set_center_freq(97_900_000)
+        with self.assertRaises(rs.RtlSdrError):
+            dev.set_center_freq(45_000_000)
+        # Gain (AGC + attenuation)
+        self.assertIsNone(dev.set_gain(True))
+        self.assertEqual(fake.agc, 1)
+        self.assertEqual(dev.set_gain(False, 36.0), 36.0)
+        self.assertEqual(fake.agc, 0)
+        self.assertEqual(fake.att, 2)  # (48 - 36) / 6
+        self.assertFalse(dev.supports_bias_tee)
+        self.assertFalse(dev.supports_ppm)
+        # Streaming
+        iq = dev.read_iq(1024)
+        self.assertEqual(len(iq), 1024)
+        dev.close()
+
+        # Unplug
+        dev2 = sb.AirspyHfLibrary(_FakeAirspyHfCDLL(count=1, unplug_after_chunks=2)).open(0)
+        with self.assertRaises(rs.RtlSdrError):
+            dev2.read_async(lambda _c: None)
+        dev2.close()
+
+
+class HackRfBackendTests(unittest.TestCase):
+    def test_states_tuning_gain_bias_stream_unplug(self):
+        self.assertEqual(sd.HackRfBackend(candidates_finder=lambda: []).probe().state, sd.DRIVER_MISSING)
+        res = sd.HackRfBackend(
+            candidates_finder=lambda: [Path("/tmp/hackrf.dll")],
+            loader=lambda _p: _FakeHackRfCDLL(count=1),
+        ).probe()
+        self.assertEqual(res.state, sd.READY)
+        self.assertTrue(res.experimental)
+
+        fake = _FakeHackRfCDLL(count=1)
+        dev = sb.HackRfLibrary(fake, Path("/tmp/hackrf.dll")).open(0)
+        dev.set_sample_rate(FS_IN)
+        self.assertEqual(fake.rate, 2_000_000.0)
+        # FM and upper AM (>= 1 MHz) work; < 1 MHz fails honestly
+        dev.set_center_freq(97_900_000)
+        dev.set_center_freq(1_090_000)
+        with self.assertRaises(rs.RtlSdrError) as ctx:
+            dev.set_center_freq(700_000)
+        self.assertIn("1 MHz", str(ctx.exception))
+        # Gain split (amp stays off)
+        applied = dev.set_gain(False, 36.0)
+        self.assertEqual(applied, 36.0)
+        self.assertEqual(fake.amp, 0)
+        self.assertEqual(fake.lna + fake.vga, 36)
+        self.assertTrue(dev.supports_bias_tee)
+        self.assertFalse(dev.supports_ppm)
+        dev.set_bias_tee(True)
+        self.assertEqual(fake.bias, 1)
+        iq = dev.read_iq(1024)
+        self.assertEqual(len(iq), 1024)
+        dev.close()
+        self.assertEqual(fake.bias, 0)
+
+        # Unplug
+        dev2 = sb.HackRfLibrary(_FakeHackRfCDLL(count=1, unplug_after_chunks=2)).open(0)
+        with self.assertRaises(rs.RtlSdrError):
+            dev2.read_async(lambda _c: None)
+        dev2.close()
+
+
+class SdrPlayBackendTests(unittest.TestCase):
+    def test_states_tuning_gain_ppm_stream_unplug(self):
+        self.assertEqual(sd.SdrPlayBackend(candidates_finder=lambda: []).probe().state, sd.DRIVER_MISSING)
+        res = sd.SdrPlayBackend(
+            candidates_finder=lambda: [Path("/tmp/sdrplay_api.dll")],
+            loader=lambda _p: _FakeSdrPlayCDLL(count=1),
+        ).probe()
+        self.assertEqual(res.state, sd.READY)
+        self.assertTrue(res.experimental)
+        self.assertIn("RSP1A", res.devices[0])
+
+        fake = _FakeSdrPlayCDLL(count=1)
+        dev = sb.SdrPlayLibrary(fake, Path("/tmp/sdrplay_api.dll")).open(0)
+        dev.set_sample_rate(FS_IN)
+        self.assertEqual(fake.dev_params.fsFreq.fsHz, 2_000_000.0)
+        # Both AM and FM work; > 2 GHz fails
+        dev.set_center_freq(700_000)
+        dev.set_center_freq(97_900_000)
+        with self.assertRaises(rs.RtlSdrError):
+            dev.set_center_freq(2_500_000_000)
+        # Gain (AGC + manual gRdB) & ppm
+        self.assertIsNone(dev.set_gain(True))
+        self.assertEqual(fake.rx_a.ctrlParams.agc.enable, 1)
+        self.assertEqual(dev.set_gain(False, 24.0), 24.0)
+        self.assertEqual(fake.rx_a.ctrlParams.agc.enable, 0)
+        self.assertEqual(fake.rx_a.tunerParams.gain.gRdB, 35)
+        self.assertTrue(dev.supports_ppm)
+        self.assertFalse(dev.supports_bias_tee)
+        dev.set_freq_correction(-3)
+        self.assertEqual(fake.dev_params.ppm, -3.0)
+        iq = dev.read_iq(512)
+        self.assertEqual(len(iq), 512)
+        dev.close()
+        self.assertTrue(fake.released)
+
+        # Unplug via DeviceRemoved event
+        dev2 = sb.SdrPlayLibrary(_FakeSdrPlayCDLL(count=1, unplug_after_chunks=2)).open(0)
+        with self.assertRaises(rs.RtlSdrError) as ctx:
+            dev2.read_async(lambda _c: None)
+        self.assertIn("disconnected", str(ctx.exception))
+        dev2.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Airspy verified installer & generic DLL chooser
+# ---------------------------------------------------------------------------
+
+
+class MultiDriverInstallTests(unittest.TestCase):
+    def test_airspy_zip_install_and_checks(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pe = _fake_pe(0x8664)
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                for _name, (member, _sha) in di.AIRSPY_DRIVER_MEMBERS.items():
+                    zf.writestr(member, pe)
+            zbytes = buf.getvalue()
+            zsha = di.sha256_bytes(zbytes)
+            pe_sha = di.sha256_bytes(pe)
+            members = {k: (m, pe_sha) for k, (m, _) in di.AIRSPY_DRIVER_MEMBERS.items()}
+
+            res = di.install_airspy_from_zip_bytes(
+                zbytes, folder=root, expect_zip_sha256=zsha, members=members)
+            self.assertEqual(res.path, root / "airspy" / "airspy.dll")
+            self.assertTrue((root / "airspy" / "libusb-1.0.dll").is_file())
+            self.assertTrue((root / "airspy" / "pthreadVC2.dll").is_file())
+
+            # Hash mismatch rejected
+            with self.assertRaises(di.DriverInstallError) as ctx:
+                di.install_airspy_from_zip_bytes(zbytes, folder=root, expect_zip_sha256="0" * 64, members=members)
+            self.assertEqual(ctx.exception.kind, "hash_mismatch")
+
+    def test_generic_dll_chooser_rejects_x86_and_accepts_x64(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dll32 = root / "hackrf32.dll"
+            dll32.write_bytes(_fake_pe(0x14C))
+            with self.assertRaises(di.DriverInstallError):
+                di.install_existing_dll(dll32, "hackrf", "hackrf.dll", folder=root / "dst")
+
+            dll64 = root / "hackrf64.dll"
+            dll64.write_bytes(_fake_pe(0x8664))
+            res = di.install_existing_dll(dll64, "hackrf", "hackrf.dll", folder=root / "dst")
+            self.assertEqual(res.path, root / "dst" / "hackrf" / "hackrf.dll")
+            self.assertTrue(res.path.is_file())
+
+            # SDRplay copy_file=False keeps original path
+            sp = root / "sdrplay_api.dll"
+            sp.write_bytes(_fake_pe(0x8664))
+            res_sp = di.install_existing_dll(sp, "sdrplay", "sdrplay_api.dll", copy_file=False)
+            self.assertEqual(res_sp.path, sp.resolve())
+
+
+# ---------------------------------------------------------------------------
+# 5. Device selection, default RTL-SDR priority, unsupported SDRs, and UI
+# ---------------------------------------------------------------------------
+
+
+class DeviceChoiceAndUiTests(unittest.TestCase):
+    def test_rtlsdr_stays_default_unless_user_picks_another(self):
+        r_rtl = sd.ProbeResult("rtlsdr", "RTL-SDR", sd.READY, "ok")
+        r_air = sd.ProbeResult("airspy", "Airspy", sd.READY, "ok", experimental=True)
+        # No preference -> RTL-SDR wins
+        self.assertEqual(sd.choose_active_backend([r_air, r_rtl], "").backend_id, "rtlsdr")
+        # User picked Airspy -> Airspy wins
+        self.assertEqual(sd.choose_active_backend([r_air, r_rtl], "airspy").backend_id, "airspy")
+        # User picked HackRF (not ready) -> falls back to RTL-SDR
+        self.assertEqual(sd.choose_active_backend([r_air, r_rtl], "hackrf").backend_id, "rtlsdr")
+        # Only Airspy ready -> Airspy wins
+        self.assertEqual(sd.choose_active_backend([r_air], "").backend_id, "airspy")
+
+    def test_unsupported_sdrs_listed_honestly(self):
+        ids = {b.id: b for b in sd.backends()}
+        for uid in ("plutosdr", "limesdr", "usrp", "bladerf", "funcube"):
+            self.assertIn(uid, ids)
+            b = ids[uid]
+            self.assertFalse(b.supported)
+            res = b.probe()
+            self.assertEqual(res.state, sd.NOT_SUPPORTED)
+            self.assertIn("not supported", res.message.lower())
+            self.assertIn("https://", res.message)
+
+    def test_sdr_setup_dialog_multi_sdr_and_saved_pick(self):
+        from PySide6.QtWidgets import QApplication
+        from modules.sdr_setup import SdrSetupDialog, USE_SDR
+
+        app = QApplication.instance() or QApplication([])
+        s = _FakeSettings()
+        results = [
+            sd.ProbeResult("rtlsdr", "RTL-SDR", sd.NO_DEVICE, "no rtl"),
+            sd.ProbeResult("airspy", "Airspy R2 / Mini", sd.READY, "Ready (experimental)", experimental=True),
+            sd.ProbeResult("airspyhf", "Airspy HF+", sd.DRIVER_MISSING, "missing", experimental=True),
+            sd.ProbeResult("hackrf", "HackRF One", sd.DRIVER_MISSING, "missing", experimental=True),
+            sd.ProbeResult("sdrplay", "SDRplay", sd.DRIVER_MISSING, "missing", experimental=True),
+        ]
+        d = SdrSetupDialog(settings=s, probe=lambda: results)
+        # Auto-selects ready Airspy when RTL-SDR is not ready
+        self.assertEqual(d._current_backend_id(), "airspy")
+        self.assertTrue(d.use_button.isEnabled())
+        self.assertFalse(d.experimental_label.isHidden())
+        self.assertFalse(d.download_button.isHidden())
+
+        # Select SDRplay -> no download button, open official page button shown
+        d._select_backend_row("sdrplay")
+        self.assertTrue(d.download_button.isHidden())
+        self.assertFalse(d.open_page_button.isHidden())
+        self.assertFalse(d.use_button.isEnabled())
+
+        # Select PlutoSDR -> not supported yet, driver box hidden, Use disabled
+        d._select_backend_row("plutosdr")
+        self.assertEqual(d.state_label.text(), "Not supported yet")
+        self.assertTrue(d.driver_box.isHidden())
+        self.assertFalse(d.use_button.isEnabled())
+
+        # Pick Airspy and confirm selection is saved in settings
+        d._select_backend_row("airspy")
+        d.use_sdr()
+        self.assertEqual(d.choice, USE_SDR)
+        self.assertEqual(s.get(sd.SELECTED_BACKEND_KEY), "airspy")
+        _ = app
+
+
+
+
+class WorkerIntegrationTests(unittest.TestCase):
+    def test_rtlsdr_worker_streams_from_fake_hackrf_and_reports_caps(self):
+        from PySide6.QtWidgets import QApplication
+        from modules.rtlsdr_worker import RtlSdrWorker
+        from modules.recorder import IqRecorder
+
+        app = QApplication.instance() or QApplication([])
+        fake = _FakeHackRfCDLL(count=1)
+        opened = []
+        blocks = []
+        tapped = []
+        failed = []
+
+        worker = RtlSdrWorker(
+            tuned_hz=97_900_000,
+            auto_gain=False,
+            gain_db=36.0,
+            library_factory=lambda: sb.HackRfLibrary(fake, Path("/tmp/hackrf.dll")),
+            ack_required=False,
+            display_fps=60.0,
+        )
+        worker.iq_tap = tapped.append
+        worker.opened.connect(lambda g, desc, gains: opened.append((g, desc, gains)))
+        worker.block_ready.connect(blocks.append)
+        worker.failed.connect(lambda g, msg: failed.append((g, msg)))
+        worker.start()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not (opened and tapped):
+            app.processEvents()
+            time.sleep(0.02)
+        worker.stop_and_wait(3000)
+        app.processEvents()
+
+        self.assertEqual(failed, [])
+        self.assertTrue(opened, "worker did not emit opened")
+        self.assertIn("experimental", opened[0][1])
+        self.assertFalse(worker.caps["ppm"])
+        self.assertTrue(worker.caps["bias_tee"])
+        self.assertTrue(worker.caps["experimental"])
+        self.assertTrue(tapped, "iq_tap received no chunks")
+        # Confirm IqRecorder can encode complex64 chunks from HackRF to .cu8
+        u8 = IqRecorder.to_u8(tapped[0])
+        self.assertEqual(len(u8), 2 * len(tapped[0]))
+        _ = (app, blocks)
+
+
+if __name__ == "__main__":
+    unittest.main()

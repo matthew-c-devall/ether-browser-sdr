@@ -193,10 +193,16 @@ class RadioSettingsDialog(QDialog):
         self.bias_check.blockSignals(False)
         if caps.get("bias_tee"):
             self.bias_check.setEnabled(True)
-            self.bias_label.setText("Supported by this rtlsdr.dll. " + BIAS_WARNING.split(".")[0] + ".")
+            note = caps.get("bias_tee_note") or "Supported by this rtlsdr.dll."
+            self.bias_label.setText(note + " " + BIAS_WARNING.split(".")[0] + ".")
         else:
             self.bias_check.setEnabled(False)
             self.bias_label.setText(caps.get("bias_tee_note", ""))
+        ppm_ok = bool(caps.get("ppm", True)) or not caps.get("ppm_note")
+        self.ppm_spin.setEnabled(ppm_ok)
+        if not ppm_ok:
+            self.ppm_apply.setEnabled(False)
+            self.ppm_label.setText(caps.get("ppm_note", "Hardware ppm correction is not supported on this SDR."))
         if self.ppm_spin.value() != int(self.tab.ppm()):
             self.ppm_spin.blockSignals(True)
             self.ppm_spin.setValue(int(self.tab.ppm()))
