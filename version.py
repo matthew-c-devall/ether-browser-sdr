@@ -1,4 +1,4 @@
 """Application version (written into IQ recording sidecars)."""
 
 APP_NAME = "Ether Browser"
-__version__ = "3.8.9"
+__version__ = "3.9.0"

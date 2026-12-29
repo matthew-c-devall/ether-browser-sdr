@@ -132,12 +132,7 @@ class SdrSetupDialog(QDialog):
         self.device_list.setWordWrap(True)
         self.device_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for b in sd.backends():
-            suffix = ""
-            if not b.supported:
-                suffix = " (not supported yet)"
-            elif b.experimental:
-                suffix = " (experimental)"
-            item = QListWidgetItem(b.name + suffix)
+            item = QListWidgetItem(self._device_list_text(b))
             item.setData(Qt.ItemDataRole.UserRole, b.id)
             self.device_list.addItem(item)
         self.device_list.setCurrentRow(0)
@@ -150,9 +145,7 @@ class SdrSetupDialog(QDialog):
         self.state_label.setWordWrap(True)
         right.addWidget(self.state_label)
 
-        self.experimental_label = QLabel(
-            "Experimental: untested on real hardware. Sample rates, gain controls, and tuning "
-            "ranges differ from RTL-SDR and have only been checked with fake-device tests so far.")
+        self.experimental_label = QLabel("")
         self.experimental_label.setWordWrap(True)
         self.experimental_label.setStyleSheet(
             "background: #3a2e00; color: #ffd966; padding: 6px; border-radius: 4px;")
@@ -268,6 +261,13 @@ class SdrSetupDialog(QDialog):
             self.results = sd.probe_all(
                 try_open=not self._radio_in_use(),
                 settings=self.settings)
+        for i in range(self.device_list.count()):
+            item = self.device_list.item(i)
+            bid = item.data(Qt.ItemDataRole.UserRole)
+            b = sd.backend_by_id(bid)
+            if b is not None:
+                item.setText(self._device_list_text(b, self._result_for(bid)))
+        self.device_list.doItemsLayout()
         if not self._initial_pick_done:
             self._initial_pick_done = True
             pref = sd.selected_backend_id(self.settings) if self.settings is not None else ""
@@ -277,6 +277,13 @@ class SdrSetupDialog(QDialog):
             elif pref:
                 self._select_backend_row(pref)
         self._show_selected()
+
+    @staticmethod
+    def _device_list_text(b: sd.SdrBackend, res: sd.ProbeResult | None = None) -> str:
+        if not b.supported:
+            return f"{b.name} (not supported yet)"
+        name = b.name + (" (experimental)" if b.experimental else "")
+        return f"{name}  -  {res.title}" if res is not None else name
 
     def _result_for(self, backend_id: str) -> sd.ProbeResult | None:
         for r in self.results:
@@ -349,7 +356,15 @@ class SdrSetupDialog(QDialog):
 
         self.state_label.setText(res.title)
         self.message_label.setText(res.message)
-        self.experimental_label.setVisible(bool(backend and backend.experimental))
+        experimental = bool(backend and backend.experimental)
+        if experimental:
+            name = backend.name.split("(")[0].strip()
+            self.experimental_label.setText(
+                f"Experimental: this hasn't been tried with a real {name} yet, "
+                "so some things may not work.")
+        else:
+            self.experimental_label.setText("")
+        self.experimental_label.setVisible(experimental)
         self.caps_label.setText(backend.capabilities_note if backend else "")
         self.caps_label.setVisible(bool(backend and backend.capabilities_note))
 

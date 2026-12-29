@@ -27,7 +27,7 @@ License: [MIT](LICENSE). Copyright (c) 2026 Discussions LLC.
 
 ## Install on Windows
 
-1. Download `EtherBrowser-Setup-3.8.9.exe` from the
+1. Download `EtherBrowser-Setup-3.9.0.exe` from the
    [releases page](https://github.com/matthew-c-devall/ether-browser-sdr/releases)
    and run it. It installs for your user account by default (no administrator needed);
    you can choose an all-users install in the setup wizard.
@@ -57,6 +57,13 @@ Type an `rf.` address into the address bar to tune:
 
 Anything that doesn't start with `rf.` is treated as a website
 (`example.com` becomes `https://example.com`) or, if it has spaces or no dot, as a search.
+
+## v3.9.0
+
+* **SDR Setup device list:** each supported SDR shows its current status after its name.
+  The list updates when you click **Retry** and after a driver is installed.
+* **Experimental warning:** the warning now names the selected SDR and says, in plain
+  words, that it hasn't been tried with that real device yet.
 
 ## v3.8.9
 
