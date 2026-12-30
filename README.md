@@ -76,7 +76,14 @@ Anything that doesn't start with `rf.` is treated as a website
   listed while Ether Browser is using it.
 * **Better resampling for Airspy, Airspy HF+ and HackRF:** one sample was lost at every block
   join, and strong stations near the edge of the captured band left ghosts elsewhere in it
-  (about -20 dB, now -75 dB). HF+ and HackRF have not been tried on real hardware.
+  (about -20 dB, now -75 dB). HackRF has not been tried on real hardware.
+* **Airspy HF+ tried on a real HF+ Discovery (Windows 11, airspyhf.dll 1.8.0):** FM is in
+  stereo (it was always mono, because samples came in 4.5 ms blocks), the SNR is right (it read
+  over 100 dB), and scans and Monitor allow for the 0.75 MHz the HF+ receives at a time.
+  FM stations are tuned nearer the middle of it, so strong ones no longer lose their upper edge.
+* **HF+ gain:** manual gain works on AM and shortwave. On FM the HF+ always sets its own gain,
+  so the gain slider and Optimize Gain are now turned off there and say why. On AM, Optimize
+  Gain waits for the radio to settle; before, it could pick the worst setting.
 * **Unplug errors name the right radio:** unplugging an Airspy, for example, no longer says
   "RTL-SDR stopped streaming".
 
