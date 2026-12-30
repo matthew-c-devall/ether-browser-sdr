@@ -494,8 +494,8 @@ class SdrPlayBackend(_GenericCtypesBackend):
     official_label = "SDRplay Hardware API v3"
     license_text = "Proprietary (SDRplay Hardware API v3)"
     capabilities_note = (
-        "Tunes 1 kHz-2 GHz (covers both AM and FM broadcast). 14/16-bit IQ at 2.0 Msps resampled to 1.92 Msps. "
-        "Supports AGC, manual gain reduction, and ppm; bias-tee is not enabled."
+        "Tunes 1 kHz-2 GHz (covers both AM and FM broadcast). 14-bit IQ at 3.84 Msps decimated to 1.92 Msps. "
+        "Supports AGC, manual gain (LNA and IF together), and ppm; bias-tee is not enabled."
     )
     lib_cls = sb.SdrPlayLibrary
     candidates_fn = staticmethod(sb.sdrplay_candidate_paths)
