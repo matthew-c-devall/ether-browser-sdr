@@ -396,6 +396,8 @@ class _FakeSdrPlayCDLL(_FakeCDLLBase):
             rxChannelB=None,
         )
         self.updates: list[int] = []
+        self.inits = 0
+        self.events: list[tuple[int, int]] = []     # (event id, first int of its params) to send
         self.released = False
         self.streaming = False
         self._thread: threading.Thread | None = None
@@ -446,9 +448,13 @@ class _FakeSdrPlayCDLL(_FakeCDLLBase):
 
     def sdrplay_api_Init(self, dev, cbs_ptr, ctx):
         cbs = cbs_ptr._obj
+        self.inits += 1
         self.streaming = True
 
         def _feed():
+            for event_id, value in self.events:
+                param = ctypes.c_int(value)
+                cbs.EventCbFn(event_id, 1, ctypes.addressof(param), None)
             n = 1024
             xi = (ctypes.c_short * n)(*([8192] * n))
             xq = (ctypes.c_short * n)(*([-4096] * n))
@@ -728,6 +734,9 @@ class HackRfBackendTests(unittest.TestCase):
 
 
 class SdrPlayBackendTests(unittest.TestCase):
+    def tearDown(self):
+        sb.SdrPlayLibrary._in_use.clear()           # a failed test must not fail the others
+
     def test_states_tuning_gain_ppm_stream_unplug(self):
         self.assertEqual(sd.SdrPlayBackend(candidates_finder=lambda: []).probe().state, sd.DRIVER_MISSING)
         res = sd.SdrPlayBackend(
@@ -741,7 +750,11 @@ class SdrPlayBackendTests(unittest.TestCase):
         fake = _FakeSdrPlayCDLL(count=1)
         dev = sb.SdrPlayLibrary(fake, Path("/tmp/sdrplay_api.dll")).open(0)
         dev.set_sample_rate(FS_IN)
-        self.assertEqual(fake.dev_params.fsFreq.fsHz, 2_000_000.0)
+        # 3.84 Msps decimated by 2 in the API: exactly 1.92 Msps
+        self.assertEqual(fake.dev_params.fsFreq.fsHz, 3_840_000.0)
+        self.assertEqual(fake.rx_a.ctrlParams.decimation.enable, 1)
+        self.assertEqual(fake.rx_a.ctrlParams.decimation.decimationFactor, 2)
+        self.assertEqual(fake.rx_a.tunerParams.bwType, 1536)
         # Both AM and FM work; > 2 GHz fails
         dev.set_center_freq(700_000)
         dev.set_center_freq(97_900_000)
@@ -749,10 +762,11 @@ class SdrPlayBackendTests(unittest.TestCase):
             dev.set_center_freq(2_500_000_000)
         # Gain (AGC + manual gRdB) & ppm
         self.assertIsNone(dev.set_gain(True))
-        self.assertEqual(fake.rx_a.ctrlParams.agc.enable, 1)
+        self.assertEqual(fake.rx_a.ctrlParams.agc.enable, sb.SDRPLAY_AGC_50HZ)
         self.assertEqual(dev.set_gain(False, 24.0), 24.0)
         self.assertEqual(fake.rx_a.ctrlParams.agc.enable, 0)
-        self.assertEqual(fake.rx_a.tunerParams.gain.gRdB, 35)
+        self.assertEqual(fake.rx_a.tunerParams.gain.LNAstate, 5)    # 26 dB at 97.9 MHz
+        self.assertEqual(fake.rx_a.tunerParams.gain.gRdB, 38)       # 26 + 38 = 88 - 24
         self.assertTrue(dev.supports_ppm)
         self.assertFalse(dev.supports_bias_tee)
         dev.set_freq_correction(-3)
@@ -768,6 +782,135 @@ class SdrPlayBackendTests(unittest.TestCase):
             dev2.read_async(lambda _c: None)
         self.assertIn("disconnected", str(ctx.exception))
         dev2.close()
+
+    @staticmethod
+    def _open(fake):
+        dev = sb.SdrPlayLibrary(fake, Path("/tmp/sdrplay_api.dll")).open(0)
+        dev.set_sample_rate(FS_IN)
+        dev.set_center_freq(97_900_000)
+        return dev
+
+    def test_api_constants_match_the_sdrplay_headers(self):
+        self.assertEqual(sb.SDRPLAY_EVENT_DEVICE_REMOVED, 2)
+        self.assertEqual(sb.SDRPLAY_EVENT_DEVICE_FAILURE, 4)
+        self.assertEqual(sb.SDRPLAY_UPDATE_CTRL_DECIMATION, 0x00800000)
+        self.assertEqual(sb.SDRPLAY_UPDATE_CTRL_AGC, 0x01000000)
+        self.assertEqual(sb.SDRPLAY_UPDATE_CTRL_OVERLOAD_ACK, 0x04000000)
+
+    def test_small_packets_are_collected_into_full_blocks(self):
+        """The dropout bug: every 0.5 ms packet used to be a block of its own."""
+        dev = self._open(_FakeSdrPlayCDLL())
+        blocks = []
+
+        def got(iq):
+            blocks.append(iq)
+            if len(blocks) == 3:
+                dev.cancel_async()
+
+        dev.read_async(got, 4, 2 * 2500)            # 2500 samples; the fake sends 1024 at a time
+        dev.close()
+        self.assertEqual([len(b) for b in blocks], [2500] * 3)
+        np.testing.assert_allclose(np.concatenate(blocks), 0.25 - 0.125j, atol=1e-5)
+
+    def test_read_iq_keeps_one_stream_running(self):
+        fake = _FakeSdrPlayCDLL()
+        dev = self._open(fake)
+        for n in (1000, 20_000, 7):
+            self.assertEqual(len(dev.read_iq(n)), n)
+        dev.set_center_freq(101_700_000)
+        self.assertEqual(len(dev.read_iq(1000)), 1000)
+        self.assertEqual(fake.inits, 1)
+        dev.close()
+        self.assertFalse(fake.streaming)
+
+    def test_rate_plan(self):
+        self.assertEqual(sb.sdrplay_rate_plan(1_920_000), (3_840_000, 2, 1536))
+        self.assertEqual(sb.sdrplay_rate_plan(2_400_000), (2_400_000, 1, 1536))
+        self.assertEqual(sb.sdrplay_rate_plan(240_000), (3_840_000, 16, 200))
+
+    def test_gain_split_is_exact_on_the_rsp1a(self):
+        for hz in (1_000_000, 98_000_000, 500_000_000, 1_500_000_000):
+            table = sb.sdrplay_lna_table(255, hz)
+            for gain in range(0, 49):
+                state, gr = sb.sdrplay_split_gain(gain, table)
+                self.assertTrue(20 <= gr <= 59)
+                self.assertEqual(table[state] + gr, 88 - gain, (hz, gain))
+
+    def test_lna_state_counts_match_the_sdrplay_headers(self):
+        def count(hw, mhz):
+            return len(sb.sdrplay_lna_table(hw, mhz * 1e6))
+        self.assertEqual([count(255, f) for f in (1, 100, 500, 1500)], [7, 10, 10, 9])
+        self.assertEqual([count(6, f) for f in (1, 55, 100)], [7, 10, 10])
+        self.assertEqual([count(2, f) for f in (100, 500)], [9, 6])
+        self.assertEqual([count(4, f) for f in (1, 30, 55, 100, 300, 500, 1500)],
+                         [19, 20, 25, 27, 28, 21, 19])
+        self.assertEqual(sb.sdrplay_lna_table(99, 1e8), (0,))
+
+    def test_changing_band_resets_the_lna_state(self):
+        fake = _FakeSdrPlayCDLL()
+        dev = self._open(fake)
+        dev.set_gain(False, 0.0)
+        self.assertEqual(fake.rx_a.tunerParams.gain.LNAstate, 8)
+        dev.set_center_freq(1_100_000)              # only states 0-6 exist here
+        self.assertLessEqual(fake.rx_a.tunerParams.gain.LNAstate, 6)
+        dev.close()
+
+    def test_auto_gain_steps_the_lna_and_acknowledges_overloads(self):
+        fake = _FakeSdrPlayCDLL()
+        gain = fake.rx_a.tunerParams.gain
+        dev = self._open(fake)
+        dev.LNA_INTERVAL_S = 0.0
+        dev.set_gain(True)
+        dev.read_iq(100)
+        for if_gr, step in ((59, 1), (40, 0), (22, -1)):
+            before = gain.LNAstate
+            gain.gRdB = if_gr
+            dev._service()
+            self.assertEqual(gain.LNAstate - before, step, if_gr)
+        dev.set_gain(False, 24.0)                   # manual: the LNA is the user's
+        gain.gRdB = 59
+        dev._service()
+        self.assertEqual(gain.LNAstate, 5)
+        dev.close()
+
+        for kind, step in ((sb.SDRPLAY_OVERLOAD_DETECTED, 1), (1, 0)):
+            fake = _FakeSdrPlayCDLL()
+            fake.events = [(sb.SDRPLAY_EVENT_POWER_OVERLOAD, kind)]
+            dev = self._open(fake)
+            dev.LNA_INTERVAL_S = 0.0
+            dev.set_gain(True)
+            before = fake.rx_a.tunerParams.gain.LNAstate
+            dev.read_iq(100)
+            dev._service()
+            self.assertIn(sb.SDRPLAY_UPDATE_CTRL_OVERLOAD_ACK, fake.updates)
+            self.assertEqual(fake.rx_a.tunerParams.gain.LNAstate - before, step)
+            dev.close()
+
+    def test_radio_in_use_is_still_listed(self):
+        fake = _FakeSdrPlayCDLL()
+        lib = sb.SdrPlayLibrary(fake, Path("/tmp/sdrplay_api.dll"))
+        dev = lib.open(0)
+        fake.count = 0                              # the API hides a selected device
+        self.assertEqual(lib.device_count(), 1)
+        self.assertIn("RSP1A", lib.device_name(0))
+        with self.assertRaises(rs.RtlSdrError) as ctx:
+            lib.open(0)
+        self.assertIn("already in use", str(ctx.exception))
+        dev.close()
+        self.assertEqual(lib.device_count(), 0)
+
+    def test_silent_stream_is_reported(self):
+        fake = _FakeSdrPlayCDLL()
+        dev = self._open(fake)
+        old, sb.SDRPLAY_STALL_S = sb.SDRPLAY_STALL_S, 0.1
+        try:
+            fake.sdrplay_api_Init = lambda *_a: 0   # starts, but no samples ever arrive
+            with self.assertRaises(rs.RtlSdrError) as ctx:
+                dev.read_async(lambda _iq: None)
+        finally:
+            sb.SDRPLAY_STALL_S = old
+            dev.close()
+        self.assertIn("stopped sending samples", str(ctx.exception))
 
 
 # ---------------------------------------------------------------------------
