@@ -577,6 +577,39 @@ class SampleAndResamplerTests(unittest.TestCase):
         self.assertTrue(r_pass.passthrough)
         self.assertIs(r_pass.process(x), x)
 
+    @staticmethod
+    def _tone_through(fs_in, hz, sizes):
+        r = sb.StreamingResampler(fs_in, FS_IN)
+        x = np.exp(2j * np.pi * hz / fs_in * np.arange(sum(sizes))).astype(np.complex64)
+        parts, at = [], 0
+        for n in sizes:
+            parts.append(r.process(x[at:at + n]))
+            at += n
+        return np.concatenate(parts)
+
+    def test_resampler_is_continuous_across_blocks(self):
+        """One input sample used to be skipped at every block join (36 deg at 250 kHz)."""
+        for fs_in in (768_000, 912_000, 2_000_000, 2_500_000, 3_000_000, 10_000_000):
+            whole = self._tone_through(fs_in, 250_000, [60_000])
+            split = self._tone_through(fs_in, 250_000, [16_384, 1, 999, 20_000, 22_616])
+            self.assertEqual(len(whole), len(split))
+            np.testing.assert_allclose(split, whole, atol=1e-5)
+            n = np.arange(len(whole))
+            phase = np.unwrap(np.angle(whole * np.exp(-2j * np.pi * 250_000 / FS_IN * n)))[500:]
+            self.assertLess(np.ptp(phase), 0.01, fs_in)
+
+    def test_resampler_has_no_ghost_stations(self):
+        for fs_in, hz in ((2_500_000, 800_000), (2_500_000, 1_150_000), (3_000_000, 800_000),
+                          (10_000_000, 1_150_000), (768_000, 300_000)):
+            y = self._tone_through(fs_in, hz, [200_000])[1000:33_768]
+            w = np.blackman(len(y))
+            db = 20 * np.log10(np.abs(np.fft.fft(y * w)) / w.sum() + 1e-12)
+            if hz < FS_IN / 2:
+                k = int(round(hz / FS_IN * len(y)))
+                self.assertGreater(db[k - 2:k + 3].max(), -1.0, (fs_in, hz))
+                db[k - 8:k + 9] = -200
+            self.assertLess(db.max(), -60.0, (fs_in, hz))
+
 
 # ---------------------------------------------------------------------------
 # 3. Non-RTL backend tests (states, tuning limits, gain, streaming, unplug)
@@ -584,6 +617,9 @@ class SampleAndResamplerTests(unittest.TestCase):
 
 
 class AirspyBackendTests(unittest.TestCase):
+    def tearDown(self):
+        sb.AirspyLibrary._in_use.clear()
+
     def test_all_five_states(self):
         self.assertEqual(sd.AirspyBackend(candidates_finder=lambda: []).probe().state, sd.DRIVER_MISSING)
         self.assertEqual(
@@ -628,8 +664,10 @@ class AirspyBackendTests(unittest.TestCase):
             dev.set_center_freq(1_090_000)
         self.assertIn("24", str(ctx.exception))
         # Gain & bias-tee
-        self.assertEqual(dev.set_gain(False, 15.0), 15.0)
+        self.assertEqual(dev.set_gain(False, 34.0), 34.5)
         self.assertEqual(fake.gain, 15)
+        dev.set_gain(False, 49.6)               # the top of the UI's slider
+        self.assertEqual(fake.gain, 21)
         self.assertIsNone(dev.set_gain(True, 0.0))
         self.assertEqual(fake.gain, 12)
         self.assertTrue(dev.supports_bias_tee)
@@ -651,6 +689,60 @@ class AirspyBackendTests(unittest.TestCase):
             dev2.read_async(chunks.append)
         self.assertGreaterEqual(len(chunks), 1)
         dev2.close()
+
+    def test_stop_is_never_called_from_the_callback(self):
+        fake = _FakeAirspyCDLL()
+        callers = []
+        stop = fake.airspy_stop_rx
+        fake.airspy_stop_rx = _CFunc(lambda d: (callers.append(threading.current_thread()), stop(d))[1])
+        dev = sb.AirspyLibrary(fake).open(0)
+        self.assertEqual(len(dev.read_iq(1024)), 1024)
+        self.assertEqual(callers, [threading.current_thread()])     # once, by the reader
+        dev.close()
+
+    def test_auto_gain_follows_the_signal(self):
+        fake = _FakeAirspyCDLL()
+        dev = sb.AirspyLibrary(fake).open(0)
+        self.assertTrue(dev.supports_auto_gain)
+        dev.AUTO_INTERVAL_S = 0.0
+        dev.set_gain(True)
+        for peak, level in ((0.3, 13), (0.7, 13), (0.95, 12), (0.0, 12)):
+            dev._peak = peak
+            dev._service_gain()
+            self.assertEqual(fake.gain, level, peak)
+        for _ in range(12):
+            dev._peak = 0.1
+            dev._service_gain()
+        self.assertEqual(fake.gain, sb.AIRSPY_AUTO_MAX_LEVEL)
+        dev.set_gain(False, 0.0)
+        dev._peak = 0.1
+        dev._service_gain()
+        self.assertEqual(fake.gain, 0)          # manual gain is left alone
+        dev.close()
+
+    def test_overload_is_visible_to_the_clip_meter(self):
+        from modules.fm_reception import CLIP_LIMIT, clip_fraction
+        dev = sb.AirspyLibrary(_FakeAirspyCDLL()).open(0)
+        for level, overloaded in ((0.25, False), (0.40, True)):
+            iq = np.full(2000, level, dtype=np.float32)
+            tr = sb.AirspyTransfer(samples=iq.ctypes.data, sample_count=1000,
+                                   sample_type=sb.AIRSPY_SAMPLE_FLOAT32_IQ)
+            dev._resampler = sb.StreamingResampler(FS_IN, FS_IN)
+            self.assertEqual(clip_fraction(dev._convert_transfer(tr)) > CLIP_LIMIT, overloaded)
+        dev.close()
+
+    def test_own_radio_stays_listed_while_open(self):
+        fake = _FakeAirspyCDLL()
+        lib = sb.AirspyLibrary(fake)
+        dev = lib.open(0)
+        fake.count = 0                          # libairspy leaves out a radio that is in use
+        self.assertEqual(lib.device_count(), 1)
+        self.assertIn("1122334455667780", lib.device_name(0))
+        with self.assertRaises(rs.RtlSdrError) as ctx:
+            lib.open(0)
+        self.assertIn("already in use", str(ctx.exception))
+        dev.close()
+        self.assertEqual(lib.device_count(), 0)
 
 
 class AirspyHfBackendTests(unittest.TestCase):
