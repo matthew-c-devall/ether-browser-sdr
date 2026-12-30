@@ -50,6 +50,13 @@ class LiveFmPipeline:
         self._display_rel = (offset_hz + (np.arange(bins) + 0.5) / bins * span_hz
                              - span_hz / 2)
         self._floor: float | None = None
+        self._received = None       # display bins the SDR really receives (None: all)
+
+    def set_usable(self, usable_hz: float | None) -> None:
+        """For an SDR that captures less than fs: ignore the empty spectrum beyond it, which
+        would otherwise pass for the noise floor (and give an SNR of over 100 dB)."""
+        inside = np.abs(self._display_rel) <= (usable_hz or np.inf) / 2
+        self._received = None if inside.all() or not inside.any() else inside
 
     def hardware_center(self, tuned_hz: int) -> int:
         """Tune the SDR below the station so its DC spike misses the channel."""
@@ -68,7 +75,11 @@ class LiveFmPipeline:
         c = FFT_SIZE // 2  # hide the DC spike
         db[c - 2:c + 3] = np.mean(np.concatenate((db[c - 8:c - 2], db[c + 3:c + 9])))
         frame = np.interp(self._display_rel, self._fft_rel, db)
-        floor = float(np.percentile(frame, 20))
+        if self._received is None:
+            floor = float(np.percentile(frame, 20))
+        else:
+            floor = float(np.percentile(frame[self._received], 20))
+            frame[~self._received] = floor
         self._floor = floor if self._floor is None else 0.9 * self._floor + 0.1 * floor
         return (frame + (NOISE_FLOOR_DB - self._floor)).astype(np.float32)
 

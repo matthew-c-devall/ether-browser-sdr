@@ -329,6 +329,8 @@ class RtlScanSource:
         from modules import sdr_devices
         self.library_factory = library_factory or sdr_devices.active_library_factory()
         self.dev = None
+        self.usable_hz = None           # set for an SDR that captures less than SCAN_FS
+        self.fm_offset_hz = None        # set for an SDR with its own FM tuning offset
 
     def open(self, gain=("auto", 0.0)) -> None:
         lib = self.library_factory()
@@ -336,6 +338,8 @@ class RtlScanSource:
             raise RuntimeError("No RTL-SDR dongle found.")
         self.dev = lib.open(0)
         self.dev.set_sample_rate(SCAN_FS)
+        self.usable_hz = getattr(self.dev, "usable_hz", None)
+        self.fm_offset_hz = getattr(self.dev, "fm_offset_hz", None)
         auto, db = gain
         self.dev.set_gain(bool(auto), float(db))
 
@@ -378,7 +382,10 @@ def quick_scan(source, band: Band = FM_BAND, threshold_db: float = DEFAULT_THRES
         band = make_band(modulation or band_params(band)["modulation"], start_mhz, end_mhz)
     bp = band_params(band)
     channels = band.channels()
-    centers = hop_centers(band)
+    half = USABLE_HALF_HZ
+    if getattr(source, "usable_hz", None):      # whole channels only, up to the edge
+        half = min(half, source.usable_hz / 2 - bp["half_bw_hz"])
+    centers = hop_centers(band, 2 * half)
     per_hop, floors = [], []
     for i, c in enumerate(centers):
         if cancel is not None and cancel.is_set():
@@ -389,8 +396,8 @@ def quick_scan(source, band: Band = FM_BAND, threshold_db: float = DEFAULT_THRES
             psd = (10 * np.log10(frames + 1e-20)).astype(np.float32)
         else:
             psd = source.spectrum()
-        measured, floor = measure_hop(psd, c, channels, half_bw_hz=bp["half_bw_hz"],
-                                      decimals=bp["decimals"])
+        measured, floor = measure_hop(psd, c, channels, usable_half_hz=half,
+                                      half_bw_hz=bp["half_bw_hz"], decimals=bp["decimals"])
         per_hop.append(measured)
         floors.append(floor)
         if progress is not None:
@@ -425,8 +432,9 @@ def deep_dwell_live(source, freq_mhz: float, dwell_s: float, cancel: threading.E
     """Tune to the station (offset like the FM tab) and demodulate for dwell_s."""
     from modules.live_fm import LiveFmPipeline
     from modules.wbfm import OFFSET_HZ
-    source.tune(freq_mhz - OFFSET_HZ / 1e6)
-    pipe = LiveFmPipeline()
+    offset = getattr(source, "fm_offset_hz", None) or OFFSET_HZ
+    source.tune(freq_mhz - offset / 1e6)
+    pipe = LiveFmPipeline(offset_hz=offset)
     end = time.monotonic() + dwell_s
     stereo_votes = 0
     blocks = 0

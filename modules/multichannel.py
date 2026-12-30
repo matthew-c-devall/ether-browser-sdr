@@ -25,6 +25,9 @@ AM_FADE = int(0.010 * AUDIO_FS)        # 10 ms fade when a channel starts or sto
 AM_MIN_CENTER_HZ = 500_000             # lowest tuning used for an AM capture window
 
 
+PREFERRED_OFFSET_HZ = 250_000     # the live tab's offset trick: station 250 kHz above center
+
+
 @dataclass(frozen=True)
 class DongleSpec:
     name: str = "RTL-SDR #0"
@@ -32,6 +35,7 @@ class DongleSpec:
     usable_hz: int = 1_600_000      # leave the band edges (anti-alias rolloff) alone
     dc_guard_hz: int = 60_000       # keep channels this far from the center (DC spike)
     channel_hz: int = 200_000
+    offset_hz: int = PREFERRED_OFFSET_HZ
 
     @property
     def max_offset(self) -> float:
@@ -73,8 +77,6 @@ def plan_groups(freqs_hz, dongle: DongleSpec = DongleSpec()) -> list[Group]:
     return groups
 
 
-PREFERRED_OFFSET_HZ = 250_000     # the live tab's offset trick: station 250 kHz above center
-
 
 def in_window(freq_hz: int, center_hz: int, dongle: DongleSpec = DongleSpec()) -> bool:
     """True if freq is inside the usable capture window around center (and off the DC spike)."""
@@ -85,11 +87,11 @@ def in_window(freq_hz: int, center_hz: int, dongle: DongleSpec = DongleSpec()) -
 def park_center(anchor_hz: int, freqs_hz, dongle: DongleSpec = DongleSpec(),
                 must_hz=()) -> int:
     """Where to park the dongle so anchor_hz (and every must_hz) is inside the window,
-    taking in as many of freqs_hz as possible. Ties prefer the 250 kHz offset."""
+    taking in as many of freqs_hz as possible. Ties prefer the dongle's offset."""
     must = [int(anchor_hz)] + [int(f) for f in must_hz]
     am = int(anchor_hz) < 2_000_000        # AM broadcast: tune above the station, never near 0 Hz
     freqs = sorted(set(int(f) for f in freqs_hz) | set(must))
-    preferred = int(anchor_hz) + (PREFERRED_OFFSET_HZ if am else -PREFERRED_OFFSET_HZ)
+    preferred = int(anchor_hz) + (dongle.offset_hz if am else -dongle.offset_hz)
     best, best_score = None, None
     for c in range(int(min(must) - dongle.max_offset), int(max(must) + dongle.max_offset) + 1,
                    25_000):
@@ -262,9 +264,11 @@ class Channelizer:
 
     def __init__(self, center_hz: int, channels: dict, fs: int = FS_IN,
                  nfft: int = 2048, bandwidth_hz: int = 200_000, am_settings: dict | None = None,
-                 muted: dict | None = None, previous: "Channelizer | None" = None) -> None:
+                 muted: dict | None = None, previous: "Channelizer | None" = None,
+                 usable_hz: float | None = None) -> None:
         """channels: key -> (freq_hz, mode), mode "fm" or "am". muted: key -> bool (default: all
-        playing). previous: the channelizer being replaced; unchanged channels keep their state."""
+        playing). previous: the channelizer being replaced; unchanged channels keep their state.
+        usable_hz: captured bandwidth, for an SDR that receives less than fs."""
         self.center_hz = int(center_hz)
         self.fs = fs
         self.nfft = nfft
@@ -298,6 +302,7 @@ class Channelizer:
         self.set_muted(muted or {})
         self._window = np.hanning(nfft).astype(np.float32)
         self._freqs = (np.arange(nfft) - nfft / 2) * fs / nfft
+        self._received = np.abs(self._freqs) <= (usable_hz or np.inf) / 2
 
     def _am_pipeline(self, key, freq: int) -> LiveAmPipeline:
         pipe = LiveAmPipeline(offset_hz=self.center_hz - int(freq))
@@ -342,8 +347,8 @@ class Channelizer:
         x = iq[:segs * self.nfft].reshape(segs, self.nfft) * self._window
         psd = np.fft.fftshift(np.mean(np.abs(np.fft.fft(x, axis=1)) ** 2, axis=0))
         c = self.nfft // 2
-        psd[c - 3:c + 4] = np.median(psd)          # hide DC
-        noise = float(np.percentile(psd, 20)) + 1e-20
+        psd[c - 3:c + 4] = np.median(psd[self._received])      # hide DC
+        noise = float(np.percentile(psd[self._received], 20)) + 1e-20
         out = {}
         half = self.bandwidth_hz / 2 * 0.8
         for key, (freq, mode) in self.channels.items():

@@ -94,7 +94,8 @@ class MonitorWorker(RtlSdrWorker):
                         applied_center = center
                         self.queue.clear()
                     channelizer = Channelizer(center, inside, am_settings=am_settings, muted=muted,
-                                              previous=channelizer)
+                                              previous=channelizer,
+                                              usable_hz=getattr(device, "usable_hz", None))
                     if not reader_started:
                         device.reset_buffer()
                         reader = self._start_reader(device)

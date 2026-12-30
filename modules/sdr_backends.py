@@ -1,7 +1,8 @@
 r"""Direct ctypes backends for non-RTL SDRs (v3.8.8, Part B).
 
 Every backend here is marked **experimental**. SDRplay has been tried with a real RSP1A
-and Airspy with a real R2, both on Windows; the others are untested on real hardware.
+and Airspy with a real R2 and a real HF+ Discovery, all on Windows; HackRF is untested on
+real hardware.
 Each implements the same Library / Device contract that RtlSdrWorker, MonitorWorker,
 Scanner, and IqRecorder already expect from modules.rtlsdr_source:
 
@@ -13,6 +14,9 @@ Scanner, and IqRecorder already expect from modules.rtlsdr_source:
   device.cancel_async(), device.reset_buffer(), device.close()
 * Capability flags: supports_async, supports_bias_tee, supports_ppm,
   supports_auto_gain, bias_tee_note, ppm_note, experimental
+* Optional: usable_hz (captured bandwidth, when it is less than the output rate suggests),
+  fm_offset_hz (how far below an FM station to tune), gain_settle_s and gain_note_at(hz)
+  (why manual gain does nothing there, or "")
 
 Every backend delivers np.complex64 chunks normalized to about -1..1 at the
 requested output sample rate (1.92 Msps for Ether Browser FM/AM pipelines),
@@ -706,6 +710,16 @@ class AirspyDevice:
 
 AIRSPYHF_ENV_DLL = "ETHER_BROWSER_AIRSPYHF_DLL"
 AIRSPYHF_FREQ_RANGES = [(9_000, 31_000_000), (60_000_000, 260_000_000)]
+AIRSPYHF_VHF_HZ = 60_000_000        # from here up the attenuator and HF AGC are not in use
+AIRSPYHF_USABLE = 0.82              # flat share of the native rate (measured on a Discovery)
+AIRSPYHF_USABLE_HZ = 748_000        # ... at 912 ksps, the rate used when the radio offers it
+# FM tuning offset. The usual 250 kHz would put the upper part of a strong station beyond the
+# edge (7-9 dB worse stereo quality on one); the HF+ has no DC spike to keep away from.
+AIRSPYHF_FM_OFFSET_HZ = 150_000
+# Samples per block at the output rate (34 ms). libairspyhf delivers 4.5 ms at a time, too
+# little for the stereo quality measurement (so FM stayed mono) and for the AM zoom.
+AIRSPYHF_BLOCK = 65_536
+AIRSPYHF_STALL_S = 5.0              # the first samples on HF take almost 2 s to arrive
 
 
 class AirspyHfTransfer(ctypes.Structure):
@@ -760,6 +774,7 @@ class AirspyHfLibrary:
 
     backend_id = "airspyhf"
     experimental = True
+    _in_use: set[int] = set()           # as in AirspyLibrary: an open radio is not listed
 
     def __init__(self, cdll, path: Path | None = None,
                  skipped_paths: list[tuple[Path, str]] | None = None) -> None:
@@ -805,9 +820,8 @@ class AirspyHfLibrary:
     def serials(self) -> list[int]:
         buf = (ctypes.c_uint64 * 16)()
         count = int(self.lib.airspyhf_list_devices(buf, 16))
-        if count <= 0:
-            return []
-        return [int(buf[i]) for i in range(min(count, 16))]
+        listed = [int(buf[i]) for i in range(max(0, min(count, 16)))]
+        return listed + [sn for sn in sorted(self._in_use) if sn not in listed]
 
     def device_count(self) -> int:
         return len(self.serials())
@@ -821,14 +835,20 @@ class AirspyHfLibrary:
     def open(self, index: int = 0) -> "AirspyHfDevice":
         handle = ctypes.c_void_p()
         sns = self.serials()
-        if self.has_open_sn and 0 <= index < len(sns):
-            ret = int(self.lib.airspyhf_open_sn(ctypes.byref(handle), sns[index]))
+        serial = sns[index] if 0 <= index < len(sns) else None
+        if serial is not None and serial in self._in_use:
+            raise RtlSdrError("The Airspy HF+ is already in use by Ether Browser.")
+        if self.has_open_sn and serial is not None:
+            ret = int(self.lib.airspyhf_open_sn(ctypes.byref(handle), serial))
         else:
             ret = int(self.lib.airspyhf_open(ctypes.byref(handle)))
         if ret != 0 or not handle.value:
             raise RtlSdrError(
                 f"Couldn't open Airspy HF+ (error {ret}). Close other SDR apps and check USB.")
-        return AirspyHfDevice(self, handle, index)
+        device = AirspyHfDevice(self, handle, index, serial)
+        if serial is not None:
+            self._in_use.add(serial)
+        return device
 
 
 class AirspyHfDevice:
@@ -840,17 +860,34 @@ class AirspyHfDevice:
     bias_tee_note = "Airspy HF+ does not have a software-switched bias-tee."
     ppm_note = "Hardware ppm correction is not used on Airspy HF+ (factory TCXO)."
 
-    def __init__(self, library: AirspyHfLibrary, handle: ctypes.c_void_p, index: int) -> None:
+    SERVICE_INTERVAL_S = 0.05
+    fm_offset_hz = AIRSPYHF_FM_OFFSET_HZ
+    gain_settle_s = 0.4             # bursts of noise for up to 0.3 s after a gain change on HF
+
+    def __init__(self, library: AirspyHfLibrary, handle: ctypes.c_void_p, index: int,
+                 serial: int | None = None) -> None:
         self._library = library
         self._lib = library.lib
         self._dev = handle
         self.index = index
+        self._serial = serial
         self._freq_hz = 1_000_000
         self._out_rate = FS_IN
         self._native_rate = 768_000
         self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+        self._auto: bool | None = None      # what the radio's AGC was last set to
         self._stop_evt = threading.Event()
         self._streaming = False
+        self._lock = threading.RLock()      # start, stop and close come from several threads
+        self._flush = False
+        self._last_samples = 0.0
+        self._blocks: queue.Queue = queue.Queue(maxsize=64)      # read_iq() only
+        self._rest = np.empty(0, dtype=np.complex64)
+
+    @property
+    def usable_hz(self) -> int:
+        """Bandwidth that is really received; the rest of the output rate is empty."""
+        return int(AIRSPYHF_USABLE * self._native_rate)
 
     def _check(self, ret: int, what: str) -> None:
         if ret != 0:
@@ -880,6 +917,7 @@ class AirspyHfDevice:
         _check_freq_ranges(int(hz), AIRSPYHF_FREQ_RANGES, "Airspy HF+")
         self._check(int(self._lib.airspyhf_set_freq(self._dev, int(hz))), "tune")
         self._freq_hz = int(hz)
+        self.reset_buffer()
 
     def center_freq(self) -> int:
         return self._freq_hz
@@ -890,90 +928,157 @@ class AirspyHfDevice:
     def tuner_gains_db(self) -> list[float]:
         return [float(i * 6) for i in range(9)]
 
+    def gain_note_at(self, hz: int) -> str:
+        """Why manual gain does nothing at this frequency ("" where it works)."""
+        if int(hz) < AIRSPYHF_VHF_HZ:
+            return ""
+        return ("The Airspy HF+ sets its own gain above 60 MHz (FM broadcast). "
+                "Manual gain works on AM and shortwave only.")
+
     def set_gain(self, auto: bool, gain_db: float = 48.0) -> float | None:
+        # Only on a change: the radio restarts its AGC on every such command, which costs
+        # over a second of silence on HF and can leave the level far too low.
+        if self._library.has_agc and self._auto != bool(auto):
+            self._check(int(self._lib.airspyhf_set_hf_agc(self._dev, 1 if auto else 0)),
+                        "auto gain" if auto else "manual gain")
+            self._auto = bool(auto)
         if auto:
-            if self._library.has_agc:
-                self._check(int(self._lib.airspyhf_set_hf_agc(self._dev, 1)), "auto gain")
             return None
-        if self._library.has_agc:
-            self._check(int(self._lib.airspyhf_set_hf_agc(self._dev, 0)), "manual gain")
         clamped = max(0.0, min(48.0, float(gain_db)))
         att_step = max(0, min(8, int(round((48.0 - clamped) / 6.0))))
         if self._library.has_att:
             self._check(int(self._lib.airspyhf_set_hf_att(self._dev, att_step)), "set attenuation")
-        return float(48 - att_step * 6)
+        # Sent on VHF too, ready for the next HF station, but it changes nothing there.
+        return None if self.gain_note_at(self._freq_hz) else float(48 - att_step * 6)
 
+    # -- streaming -----------------------------------------------------------
     def reset_buffer(self) -> None:
-        self._resampler.reset()
+        """Forget samples captured before now (retune, new rate)."""
+        self._flush = True              # the callback resets the resampler, which it alone uses
+        self._rest = self._rest[:0]
+        while True:
+            try:
+                self._blocks.get_nowait()
+            except queue.Empty:
+                return
 
-    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
-                   buf_len: int = 262_144) -> None:
-        self._stop_evt.clear()
-        self._resampler.reset()
+    def _start_stream(self, deliver: Callable[[np.ndarray], None]) -> None:
+        need = int(np.ceil(AIRSPYHF_BLOCK * self._native_rate / self._out_rate))
+        parts: list[bytes] = []
+        have = 0
 
         def _cb(transfer_ptr):
+            nonlocal have
             if self._stop_evt.is_set():
                 return 1
             try:
+                if self._flush:
+                    self._flush = False
+                    parts.clear()
+                    have = 0
+                    self._resampler.reset()
                 t = transfer_ptr.contents
                 n = int(t.sample_count)
-                if n > 0 and t.samples:
-                    raw = ctypes.string_at(t.samples, n * 8)
+                if n <= 0 or not t.samples:
+                    return 0
+                self._last_samples = time.monotonic()
+                parts.append(ctypes.string_at(t.samples, n * 8))
+                have += n
+                if have >= need:
+                    raw = b"".join(parts)
+                    parts.clear()
+                    have = 0
                     iq = self._resampler.process(iq_from_f32(raw))
                     if len(iq):
-                        callback(iq)
-            except Exception:
+                        deliver(iq)
+            except Exception:           # never let an exception cross into C
                 pass
             return 0
 
-        self._cb_ref = AIRSPYHF_CB(_cb)
-        ret = int(self._lib.airspyhf_start(self._dev, self._cb_ref, None))
-        if ret != 0:
-            raise RtlSdrError(f"Airspy HF+ failed to start streaming (error {ret}).")
-        self._streaming = True
+        self._stop_evt.clear()
+        self.reset_buffer()
+        with self._lock:
+            self._cb_ref = AIRSPYHF_CB(_cb)     # keep alive while streaming
+            self._last_samples = time.monotonic()
+            ret = int(self._lib.airspyhf_start(self._dev, self._cb_ref, None))
+            if ret != 0:
+                raise RtlSdrError(f"Airspy HF+ failed to start streaming (error {ret}).")
+            self._streaming = True
+
+    def _stop_stream(self) -> None:
+        """Never call this from libairspyhf's callback: airspyhf_stop() waits for its threads."""
+        self._stop_evt.set()
+        with self._lock:
+            if self._streaming:
+                self._streaming = False
+                try:
+                    self._lib.airspyhf_stop(self._dev)
+                except Exception:
+                    pass
+
+    def _check_alive(self) -> None:
+        with self._lock:
+            if self._stop_evt.is_set():
+                return
+            if int(self._lib.airspyhf_is_streaming(self._dev)) <= 0:
+                raise RtlSdrError("Airspy HF+ stopped streaming (device disconnected or USB error).")
+            if time.monotonic() - self._last_samples > AIRSPYHF_STALL_S:
+                raise RtlSdrError("Airspy HF+ stopped sending samples. Unplug it and plug it in again.")
+
+    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
+                   buf_len: int = 262_144) -> None:
+        """Stream until cancel_async(), in blocks of about 34 ms; buf_* are not used."""
+        self._stop_stream()             # a read_iq() stream may still be running
+        self._start_stream(callback)
         try:
-            while not self._stop_evt.is_set():
-                if int(self._lib.airspyhf_is_streaming(self._dev)) <= 0:
-                    if not self._stop_evt.is_set():
-                        raise RtlSdrError("Airspy HF+ stopped streaming (device disconnected or USB error).")
-                    break
-                self._stop_evt.wait(0.05)
+            while not self._stop_evt.wait(self.SERVICE_INTERVAL_S):
+                self._check_alive()
         finally:
-            self._streaming = False
-            try:
-                self._lib.airspyhf_stop(self._dev)
-            except Exception:
-                pass
+            self._stop_stream()
 
     def cancel_async(self) -> None:
-        self._stop_evt.set()
-        if self._streaming and self._dev and self._dev.value:
+        self._stop_evt.set()            # only a request; the reading thread stops the radio
+
+    def _queue_block(self, iq: np.ndarray) -> None:
+        while True:
             try:
-                self._lib.airspyhf_stop(self._dev)
-            except Exception:
-                pass
+                self._blocks.put_nowait(iq)
+                return
+            except queue.Full:          # nobody is reading: keep the newest samples
+                try:
+                    self._blocks.get_nowait()
+                except queue.Empty:
+                    pass
 
     def read_iq(self, num_samples: int) -> np.ndarray:
-        chunks: list[np.ndarray] = []
-        got = 0
+        """Next num_samples of a continuous stream.
 
-        def _collect(iq: np.ndarray) -> None:
-            nonlocal got
-            chunks.append(iq)
-            got += len(iq)
-            if got >= num_samples:
-                self.cancel_async()
-
-        self.read_async(_collect)
-        if not chunks:
-            return np.empty(0, dtype=np.complex64)
-        return np.concatenate(chunks)[:num_samples]
+        The stream keeps running between calls (until close()): starting it takes almost
+        2 s on HF, far too long for every hop of a scan.
+        """
+        if not self._streaming or self._stop_evt.is_set():
+            self._stop_stream()
+            self._start_stream(self._queue_block)
+        chunks = [self._rest]
+        got = len(self._rest)
+        while got < num_samples and not self._stop_evt.is_set():
+            try:
+                iq = self._blocks.get(timeout=self.SERVICE_INTERVAL_S)
+                chunks.append(iq)
+                got += len(iq)
+            except queue.Empty:
+                self._check_alive()
+        out = np.concatenate(chunks)
+        self._rest = out[num_samples:]
+        return out[:num_samples]
 
     def close(self) -> None:
-        self.cancel_async()
-        if self._dev is not None and self._dev.value:
-            self._lib.airspyhf_close(self._dev)
-            self._dev = ctypes.c_void_p()
+        self._stop_stream()
+        with self._lock:
+            if self._dev is not None and self._dev.value:
+                self._lib.airspyhf_close(self._dev)
+                self._dev = ctypes.c_void_p()
+                self._library._in_use.discard(self._serial)
 
 
 # ---------------------------------------------------------------------------

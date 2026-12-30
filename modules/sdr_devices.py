@@ -56,6 +56,7 @@ from modules.rtlsdr_source import (  # noqa: E402
     RtlSdrNotFound,
     candidate_paths,
 )
+from modules.wbfm import OFFSET_HZ
 from modules.settings import Settings  # noqa: E402
 
 DRIVER_MISSING = "driver_missing"
@@ -117,6 +118,8 @@ class SdrBackend:
     official_label = ""
     license_text = ""
     capabilities_note = ""
+    usable_hz = 1_600_000       # captured bandwidth without the edges (Monitor's window)
+    fm_offset_hz = OFFSET_HZ    # preferred distance between an FM station and the center
 
     def probe(self, try_open: bool = True, saved_path: str | None = None) -> ProbeResult:  # pragma: no cover
         raise NotImplementedError
@@ -444,9 +447,12 @@ class AirspyHfBackend(_GenericCtypesBackend):
     license_text = "BSD-3-Clause (libairspyhf)"
     capabilities_note = (
         "Tunes 9 kHz-31 MHz and 60-260 MHz (covers both AM and FM broadcast). "
-        "Native 768/912 ksps upsampled to 1.92 Msps (narrower RF waterfall span). "
-        "Supports HF AGC and 0-48 dB manual attenuation; no bias-tee or ppm control."
+        "Receives about 0.75 MHz at a time, so the RF waterfall is empty beyond that. "
+        "Automatic or manual gain (0-48 dB) on AM and shortwave; on FM the radio always sets "
+        "its own gain. No bias-tee or ppm control."
     )
+    usable_hz = sb.AIRSPYHF_USABLE_HZ
+    fm_offset_hz = sb.AIRSPYHF_FM_OFFSET_HZ
     lib_cls = sb.AirspyHfLibrary
     candidates_fn = staticmethod(sb.airspyhf_candidate_paths)
     missing_hint = (
@@ -666,6 +672,12 @@ def active_library_factory(settings: Settings | None = None) -> Callable[[], obj
         if b is not None and b.supported:
             return b.make_library_factory(saved_path=saved_dll_path(pref, st))
     return RtlSdrLibrary.load
+
+
+def active_window(settings: Settings | None = None) -> tuple[int, int]:
+    """(captured bandwidth, preferred station offset) in Hz of the user's selected SDR."""
+    b = backend_by_id(selected_backend_id(settings) or "rtlsdr") or SdrBackend
+    return int(b.usable_hz), int(b.fm_offset_hz)
 
 
 def detect_active_sdr(settings: Settings | None = None) -> tuple[bool, str]:

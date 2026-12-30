@@ -234,6 +234,8 @@ def _card() -> QFrame:
     frame.setObjectName("card")
     return frame
 
+OPTIMIZE_GAIN_TIP = "Sweep the RF gain and keep the best SNR"
+
 
 class FmRadioTab(RadioTabWidget):
     """Native tab for commercial FM broadcast stations."""
@@ -490,7 +492,7 @@ class FmRadioTab(RadioTabWidget):
         self.radio_button.clicked.connect(self.open_radio_settings)
         self.optimize_gain_button = QPushButton("Optimize Gain")
         self.optimize_gain_button.setObjectName("optimizeGainButton")
-        self.optimize_gain_button.setToolTip("Sweep the RF gain and keep the best SNR")
+        self.optimize_gain_button.setToolTip(OPTIMIZE_GAIN_TIP)
         self.optimize_gain_button.clicked.connect(self.start_gain_optimizer)
         controls.addWidget(self.optimize_gain_button)
         controls.addWidget(self.radio_button)
@@ -2060,6 +2062,13 @@ class FmRadioTab(RadioTabWidget):
 
     def _set_caps(self, caps: dict) -> None:
         self._caps = caps
+        note = caps.get("gain_note") or ""      # this SDR sets its own gain here
+        self.gain_auto_check.setEnabled(not note)
+        self.gain_slider.setToolTip(note)
+        self.gain_auto_check.setToolTip(note)
+        self.optimize_gain_button.setEnabled(not note)
+        self.optimize_gain_button.setToolTip(note or OPTIMIZE_GAIN_TIP)
+        self._update_gain_ui()
         self.radio_caps_changed.emit(dict(caps))
 
     def is_gain_sweeping(self) -> bool:
@@ -2074,7 +2083,7 @@ class FmRadioTab(RadioTabWidget):
             return "The gain is baked into an IQ recording; the optimizer needs the live dongle."
         if self._source_key == SOURCE_RTL and (self._worker is None or not self._live_active):
             return "Wait for the RTL-SDR to start, then try again."
-        return ""
+        return self._caps.get("gain_note") or ""
 
     def start_gain_optimizer(self) -> str:
         if self._sweeping:
@@ -2461,8 +2470,9 @@ class FmRadioTab(RadioTabWidget):
 
     def _update_gain_ui(self) -> None:
         auto = self.gain_auto()
-        self.gain_slider.setEnabled(not auto)
-        if auto:
+        fixed = bool(self._caps.get("gain_note"))
+        self.gain_slider.setEnabled(not auto and not fixed)
+        if auto or fixed:
             self.gain_label.setText("AGC")
         elif self._device_gains:
             actual = min(self._device_gains, key=lambda g: abs(g - self.gain_db()))
