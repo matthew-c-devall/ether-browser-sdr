@@ -250,6 +250,14 @@ class RtlSdrWorker(QThread):
         thread.start()
         return thread
 
+    def _stream_error(self) -> RtlSdrError:
+        """Why the stream ended. Driver errors already name the radio (Airspy, SDRplay...)."""
+        exc = self._reader_error
+        if isinstance(exc, RtlSdrError):
+            return RtlSdrError(str(exc))
+        return RtlSdrError(f"The SDR stopped streaming: {exc}" if exc is not None
+                           else "The SDR stopped streaming.")
+
     # -- DSP thread helpers ---------------------------------------------------------
     def _apply_ppm(self, device, ppm: int) -> int:
         if self.caps.get("ppm") and hasattr(device, "set_freq_correction"):
@@ -378,9 +386,7 @@ class RtlSdrWorker(QThread):
                 raw = self.queue.get(0.25)
                 if raw is None:
                     if self._reader_done.is_set() and not self._stop.is_set():
-                        if self._reader_error is not None:
-                            raise RtlSdrError(f"RTL-SDR stopped streaming: {self._reader_error}")
-                        raise RtlSdrError("RTL-SDR stopped streaming.")
+                        raise self._stream_error()
                     continue
                 with self._lock:
                     freq, gain, bw = self._freq, self._gain, self._bandwidth
@@ -456,7 +462,7 @@ class RtlSdrWorker(QThread):
         except RtlSdrError as exc:
             self.failed.emit(self.generation, str(exc))
         except Exception as exc:  # keep the GUI alive whatever happens
-            self.failed.emit(self.generation, f"RTL-SDR stopped: {exc}")
+            self.failed.emit(self.generation, f"The SDR stopped: {exc}")
         finally:
             self._stop.set()
             if device is not None and self.bias_tee_on:

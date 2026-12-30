@@ -1641,7 +1641,7 @@ class FmRadioTab(RadioTabWidget):
             return
         self._stop_live()
         self.waterfall.set_message(
-            "RTL-SDR stopped.\nSee the status message above, or switch back to Simulated RF.")
+            "The SDR stopped.\nSee the status message above, or switch back to Simulated RF.")
         self.set_status(message, warn=True)
         self._update_signal_ui()
 
