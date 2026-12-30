@@ -58,6 +58,19 @@ Type an `rf.` address into the address bar to tune:
 Anything that doesn't start with `rf.` is treated as a website
 (`example.com` becomes `https://example.com`) or, if it has spaces or no dot, as a search.
 
+## Unreleased
+
+* **SDRplay RSP1A works (tried on a real RSP1A, Windows 11, API v3.15):** audio no longer
+  cuts out about once a second, and the spectrum and SNR work. The SDRplay API hands over
+  samples in 0.5 ms packets; they are now collected into the 68 ms blocks the engine expects.
+* **Exact sample rate:** the RSP runs at 3.84 Msps and the SDRplay API decimates by 2 to
+  1.92 Msps, so nothing has to be resampled in Python.
+* **Gain controls the LNA too:** manual gain (0-48 dB) sets the LNA state and the IF gain
+  together, and Auto also steps the LNA, so strong local stations no longer overload the
+  tuner. AGC on/off and unplug detection now use the correct SDRplay API constants.
+* Other RSP models use the gain tables from the SDRplay API specification but have not been
+  tried on real hardware.
+
 ## v3.9.0
 
 * **SDR Setup device list:** each supported SDR shows its current status after its name.
