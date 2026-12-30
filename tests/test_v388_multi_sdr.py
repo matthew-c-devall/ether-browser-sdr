@@ -1174,6 +1174,36 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(len(u8), 2 * len(tapped[0]))
         _ = (app, blocks)
 
+    def test_unplug_error_names_the_right_radio(self):
+        """Unplugging an Airspy used to say "RTL-SDR stopped streaming: Airspy stopped..."."""
+        from modules.monitor_worker import MonitorWorker
+        from modules.rtlsdr_worker import RtlSdrWorker
+
+        self.addCleanup(sb.AirspyLibrary._in_use.clear)
+        self.addCleanup(sb.SdrPlayLibrary._in_use.clear)
+        path = Path("/tmp/fake.dll")
+        for name, lib_cls, fake_cls in (
+                ("Airspy", sb.AirspyLibrary, _FakeAirspyCDLL),
+                ("Airspy HF+", sb.AirspyHfLibrary, _FakeAirspyHfCDLL),
+                ("HackRF One", sb.HackRfLibrary, _FakeHackRfCDLL),
+                ("SDRplay", sb.SdrPlayLibrary, _FakeSdrPlayCDLL)):
+            for worker_cls in (RtlSdrWorker, MonitorWorker):
+                with self.subTest(radio=name, worker=worker_cls.__name__):
+                    def factory(lib_cls=lib_cls, fake_cls=fake_cls):
+                        return lib_cls(fake_cls(unplug_after_chunks=2), path)
+
+                    if worker_cls is MonitorWorker:
+                        worker = MonitorWorker(library_factory=factory)
+                        worker.set_park({"a": (97_900_000, "fm")}, {"a": True}, 98_000_000)
+                    else:
+                        worker = RtlSdrWorker(97_900_000, library_factory=factory)
+                    failed = []
+                    worker.failed.connect(lambda _g, msg, out=failed: out.append(msg))
+                    worker.run()                    # in this thread; ends with the unplug
+                    self.assertEqual(len(failed), 1)
+                    self.assertTrue(failed[0].startswith(name + " "), failed[0])
+                    self.assertNotIn("RTL-SDR", failed[0])
+
 
 if __name__ == "__main__":
     unittest.main()
