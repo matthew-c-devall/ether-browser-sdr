@@ -77,6 +77,8 @@ Anything that doesn't start with `rf.` is treated as a website
 * **Better resampling for Airspy, Airspy HF+ and HackRF:** one sample was lost at every block
   join, and strong stations near the edge of the captured band left ghosts elsewhere in it
   (about -20 dB, now -75 dB). HF+ and HackRF have not been tried on real hardware.
+* **Unplug errors name the right radio:** unplugging an Airspy, for example, no longer says
+  "RTL-SDR stopped streaming".
 
 ## v3.9.0
 
