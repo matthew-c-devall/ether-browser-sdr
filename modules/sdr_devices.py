@@ -417,7 +417,8 @@ class AirspyBackend(_GenericCtypesBackend):
     license_text = "BSD-3-Clause (libairspy); bundles LGPL-2.1 libusb-1.0.dll and pthreadVC2.dll"
     capabilities_note = (
         "Tunes 24-1750 MHz (FM broadcast works; AM broadcast needs an upconverter such as SpyVerter). "
-        "Resamples 2.5/3.0 Msps to 1.92 Msps. Manual linearity gain (0-21) and 4.5 V bias-tee; no ppm control."
+        "Resamples 2.5/3.0 Msps to 1.92 Msps. Automatic or manual gain (22 linearity steps) and "
+        "4.5 V bias-tee; no ppm control."
     )
     lib_cls = sb.AirspyLibrary
     candidates_fn = staticmethod(sb.airspy_candidate_paths)

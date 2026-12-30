@@ -1,9 +1,9 @@
 r"""Direct ctypes backends for non-RTL SDRs (v3.8.8, Part B).
 
-Every backend here is marked **experimental**. SDRplay has been tried with a real
-RSP1A on Windows; the others are untested on real hardware. Each implements the same Library / Device contract that
-RtlSdrWorker, MonitorWorker, Scanner, and IqRecorder already expect from
-modules.rtlsdr_source:
+Every backend here is marked **experimental**. SDRplay has been tried with a real RSP1A
+and Airspy with a real R2, both on Windows; the others are untested on real hardware.
+Each implements the same Library / Device contract that RtlSdrWorker, MonitorWorker,
+Scanner, and IqRecorder already expect from modules.rtlsdr_source:
 
 * lib.device_count(), lib.device_name(index), lib.open(index)
 * device.set_sample_rate(hz), device.sample_rate()
@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -116,74 +117,56 @@ def iq_from_i16_split(xi, xq) -> np.ndarray:
 class StreamingResampler:
     """Phase-continuous complex64 resampler from hardware rate to DSP rate.
 
-    Pass-through when fs_in == fs_out. When downsampling, applies a
-    lightweight windowed-sinc FIR anti-aliasing filter with overlap state
-    before linear fractional interpolation.
+    Pass-through when fs_in == fs_out. Otherwise a rational (up L, down M) polyphase FIR:
+    flat to 0.44 of the lower rate, about 70 dB down from 0.56 of it. Input is taken in
+    frames of M samples, each giving L output samples; the remainder waits for the next call.
     """
 
-    def __init__(self, fs_in: float, fs_out: float = FS_IN, taps: int = 31) -> None:
+    STOPBAND_DB = 70.0
+    TRANSITION = 0.115              # width of the filter's skirt, as a share of the lower rate
+
+    def __init__(self, fs_in: float, fs_out: float = FS_IN) -> None:
         self.fs_in = float(fs_in)
         self.fs_out = float(fs_out)
         self.passthrough = int(round(self.fs_in)) == int(round(self.fs_out))
-        self._step = self.fs_in / self.fs_out
-        self._pos = 0.0
-        self._last: np.complex64 | None = None
-        if not self.passthrough and self.fs_in > self.fs_out:
-            cutoff = 0.45 * self.fs_out
-            n = int(taps) | 1
-            t = np.arange(n, dtype=np.float64) - (n - 1) / 2.0
-            h = (2.0 * cutoff / self.fs_in) * np.sinc(2.0 * cutoff / self.fs_in * t)
-            h *= np.hanning(n)
-            self._h = (h / np.sum(h)).astype(np.float32)
-            self._zi = np.zeros(n - 1, dtype=np.complex64)
-        else:
-            self._h = None
-            self._zi = None
+        self._buf: np.ndarray | None = None         # filter history + samples not used yet
+        if self.passthrough:
+            return
+        ratio = Fraction(int(round(self.fs_out)), int(round(self.fs_in))).limit_denominator(4096)
+        self._up, self._down = ratio.numerator, ratio.denominator
+        low = min(self.fs_in, self.fs_out) / self.fs_in         # lower rate, in cycles/sample
+        taps = int(np.ceil((self.STOPBAND_DB - 8.0)
+                           / (2.285 * 2.0 * np.pi * self.TRANSITION * low)))
+        self._history = taps
+        # Column m holds the filter for output m of a frame, taken at input time m * M / L.
+        t = (np.arange(taps + self._down)[:, None] - taps / 2.0
+             - np.arange(self._up)[None, :] * self._down / self._up)
+        beta = 0.1102 * (self.STOPBAND_DB - 8.7)
+        window = np.i0(beta * np.sqrt(np.clip(1.0 - (2.0 * t / taps) ** 2, 0.0, None)))
+        h = np.where(np.abs(t) <= taps / 2.0, np.sinc(low * t) * window, 0.0)
+        self._h = (h / h.sum(axis=0)).astype(np.float32)
 
     def reset(self) -> None:
-        self._pos = 0.0
-        self._last = None
-        if self._zi is not None:
-            self._zi[:] = 0
+        self._buf = None
 
     def process(self, iq: np.ndarray) -> np.ndarray:
         x = np.asarray(iq, dtype=np.complex64)
-        if len(x) == 0:
+        if len(x) == 0 or self.passthrough:
             return x
-        if self.passthrough:
-            return x
-        if self._h is not None:
-            buf = np.concatenate((self._zi, x))
-            yr = np.convolve(buf.real, self._h, mode="valid")
-            yi = np.convolve(buf.imag, self._h, mode="valid")
-            self._zi = buf[len(buf) - len(self._zi):].copy()
-            x = (yr + 1j * yi).astype(np.complex64)
-        if self._last is not None:
-            x_ext = np.empty(len(x) + 1, dtype=np.complex64)
-            x_ext[0] = self._last
-            x_ext[1:] = x
-            offset = 1.0
-        else:
-            x_ext = x
-            offset = 0.0
-        self._last = x[-1]
-        n_ext = len(x_ext)
-        start = self._pos + offset
-        max_idx = n_ext - 1.0
-        if start >= max_idx:
-            self._pos = start - max_idx
+        if self._buf is None:       # start as if the first sample had always been there
+            self._buf = np.full(self._history, x[0], dtype=np.complex64)
+        buf = np.concatenate((self._buf, x))
+        frames = (len(buf) - self._history) // self._down
+        if frames <= 0:
+            self._buf = buf
             return np.empty(0, dtype=np.complex64)
-        count = int(np.floor((max_idx - start) / self._step)) + 1
-        positions = start + np.arange(count, dtype=np.float64) * self._step
-        positions = positions[positions < max_idx]
-        if len(positions) == 0:
-            self._pos = start - max_idx
-            return np.empty(0, dtype=np.complex64)
-        self._pos = float(positions[-1] + self._step - max_idx)
-        idx = positions.astype(np.int64)
-        frac = (positions - idx).astype(np.float32)
-        out = x_ext[idx] * (np.float32(1.0) - frac) + x_ext[idx + 1] * frac
-        return out.astype(np.complex64, copy=False)
+        self._buf = buf[frames * self._down:].copy()
+        width = self._history + self._down
+        out = np.empty((frames, self._up), dtype=np.complex64)
+        for part, dest in ((buf.real, out.real), (buf.imag, out.imag)):
+            rows = np.lib.stride_tricks.sliding_window_view(part, width)[::self._down][:frames]
+            dest[:] = np.ascontiguousarray(rows) @ self._h
+        return out.ravel()
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +310,13 @@ AIRSPY_ENV_DLL = "ETHER_BROWSER_AIRSPY_DLL"
 AIRSPY_SAMPLE_FLOAT32_IQ = 0
 AIRSPY_SAMPLE_INT16_IQ = 2
 AIRSPY_FREQ_RANGES = [(24_000_000, 1_750_000_000)]
+AIRSPY_MAX_LEVEL = 21               # libairspy's linearity gain steps: 0-21, about 4 dB apart
+AIRSPY_AUTO_LEVEL = 12              # where automatic gain starts
+AIRSPY_AUTO_MAX_LEVEL = 18          # more gain than this adds overload risk but hardly any SNR
+AIRSPY_GAIN_STEP = 2.3              # spreads the steps over the UI's 0-49.6 gain scale
+# libairspy's I/Q reaches only about 0.36 when an R2 starts to overload (measured on strong and
+# weak FM stations). Scaled so that this is full scale, as the overload meter expects.
+AIRSPY_IQ_SCALE = 1.0 / 0.36
 
 
 class AirspyTransfer(ctypes.Structure):
@@ -385,6 +375,9 @@ class AirspyLibrary:
 
     backend_id = "airspy"
     experimental = True
+    # Serial numbers this process has open. libairspy can't list a radio that is in use, so
+    # without this the Airspy would look unplugged while it is playing.
+    _in_use: set[int] = set()
 
     def __init__(self, cdll, path: Path | None = None,
                  skipped_paths: list[tuple[Path, str]] | None = None) -> None:
@@ -433,9 +426,8 @@ class AirspyLibrary:
             return []
         buf = (ctypes.c_uint64 * 16)()
         count = int(self.lib.airspy_list_devices(buf, 16))
-        if count <= 0:
-            return []
-        return [int(buf[i]) for i in range(min(count, 16))]
+        listed = [int(buf[i]) for i in range(max(0, min(count, 16)))]
+        return listed + [sn for sn in sorted(self._in_use) if sn not in listed]
 
     def device_count(self) -> int:
         if self.has_list:
@@ -455,25 +447,37 @@ class AirspyLibrary:
     def open(self, index: int = 0) -> "AirspyDevice":
         handle = ctypes.c_void_p()
         sns = self.serials()
-        if self.has_open_sn and 0 <= index < len(sns):
-            ret = int(self.lib.airspy_open_sn(ctypes.byref(handle), sns[index]))
+        serial = sns[index] if 0 <= index < len(sns) else None
+        if serial is not None and serial in self._in_use:
+            raise RtlSdrError("The Airspy R2/Mini is already in use by Ether Browser.")
+        if self.has_open_sn and serial is not None:
+            ret = int(self.lib.airspy_open_sn(ctypes.byref(handle), serial))
         else:
             ret = int(self.lib.airspy_open(ctypes.byref(handle)))
         if ret != 0 or not handle.value:
             raise RtlSdrError(
                 f"Couldn't open Airspy R2/Mini (error {ret}). Close other SDR apps "
                 "(SDR#, SDR++) and check the USB driver.")
-        return AirspyDevice(self, handle, index)
+        device = AirspyDevice(self, handle, index, serial)
+        if serial is not None:
+            self._in_use.add(serial)
+        return device
 
 
 class AirspyDevice:
     experimental = True
     supports_async = True
     supports_ppm = False
-    supports_auto_gain = False
+    supports_auto_gain = True
     ppm_note = "Hardware ppm correction is not supported on Airspy R2/Mini."
 
-    def __init__(self, library: AirspyLibrary, handle: ctypes.c_void_p, index: int) -> None:
+    SERVICE_INTERVAL_S = 0.05
+    AUTO_INTERVAL_S = 0.2           # time for a gain step to show up in the samples
+    AUTO_LESS_ABOVE = 0.92          # peak sample: close to overload, one step down
+    AUTO_MORE_BELOW = 0.45          # a step is at most x1.85, so this can't overshoot
+
+    def __init__(self, library: AirspyLibrary, handle: ctypes.c_void_p, index: int,
+                 serial: int | None = None) -> None:
         self._library = library
         self._lib = library.lib
         self._dev = handle
@@ -485,7 +489,13 @@ class AirspyDevice:
         self._bias_on = False
         self._stop_evt = threading.Event()
         self._streaming = False
-        self._gain_level = 12
+        self._serial = serial
+        self._lock = threading.RLock()      # gain is set from the DSP and the reader thread
+        self._flush = False
+        self._auto = True
+        self._gain_level = AIRSPY_AUTO_LEVEL
+        self._peak = 0.0                    # largest sample since the last automatic step
+        self._last_auto = 0.0
         self._sample_type = AIRSPY_SAMPLE_FLOAT32_IQ
         self._lib.airspy_set_sample_type(self._dev, self._sample_type)
 
@@ -531,6 +541,7 @@ class AirspyDevice:
             "or an upconverter like SpyVerter.")
         self._check(int(self._lib.airspy_set_freq(self._dev, int(hz))), "tune")
         self._freq_hz = int(hz)
+        self._flush = True
 
     def center_freq(self) -> int:
         return self._freq_hz
@@ -554,43 +565,74 @@ class AirspyDevice:
         return f"{name}, native {self._native_rate / 1e6:.2f} Msps (experimental)"
 
     def tuner_gains_db(self) -> list[float]:
-        return [float(i) for i in range(22)]
+        return [round(i * AIRSPY_GAIN_STEP, 1) for i in range(AIRSPY_MAX_LEVEL + 1)]
 
-    def set_gain(self, auto: bool, gain_db: float = 12.0) -> float | None:
-        level = 12 if auto else max(0, min(21, int(round(float(gain_db)))))
+    def _set_level(self, level: int) -> None:
         if self._library.has_linearity:
             self._check(int(self._lib.airspy_set_linearity_gain(self._dev, level)), "set gain")
         self._gain_level = level
-        return None if auto else float(level)
+        self._peak = 0.0
+        self._last_auto = time.monotonic()
+
+    def set_gain(self, auto: bool, gain_db: float = 28.0) -> float | None:
+        with self._lock:
+            self._auto = bool(auto)
+            level = AIRSPY_AUTO_LEVEL if auto else max(
+                0, min(AIRSPY_MAX_LEVEL, int(round(float(gain_db) / AIRSPY_GAIN_STEP))))
+            self._set_level(level)
+            return None if auto else round(level * AIRSPY_GAIN_STEP, 1)
+
+    def _service_gain(self) -> None:
+        """Automatic gain: as much as fits without overload. Never raises."""
+        with self._lock:
+            if not self._auto or time.monotonic() - self._last_auto < self.AUTO_INTERVAL_S:
+                return
+            peak, self._peak = self._peak, 0.0
+            level = self._gain_level
+            if peak > self.AUTO_LESS_ABOVE:
+                level -= 1
+            elif 0.0 < peak < self.AUTO_MORE_BELOW:
+                level += 1
+            level = max(0, min(AIRSPY_AUTO_MAX_LEVEL, level))
+            try:
+                if level != self._gain_level:
+                    self._set_level(level)
+                self._last_auto = time.monotonic()
+            except RtlSdrError:
+                pass                # tried again at the next interval
 
     def reset_buffer(self) -> None:
-        self._resampler.reset()
+        self._flush = True          # the callback resets the resampler, which it alone uses
 
     def _convert_transfer(self, transfer: AirspyTransfer) -> np.ndarray:
         n = int(transfer.sample_count)
         if n <= 0 or not transfer.samples:
             return np.empty(0, dtype=np.complex64)
         if transfer.sample_type == AIRSPY_SAMPLE_INT16_IQ:
-            raw = ctypes.string_at(transfer.samples, n * 4)
-            iq = iq_from_i16_interleaved(raw)
+            iq = iq_from_i16_interleaved(ctypes.string_at(transfer.samples, n * 4))
         else:
-            raw = ctypes.string_at(transfer.samples, n * 8)
-            iq = iq_from_f32(raw)
+            iq = iq_from_f32(ctypes.string_at(transfer.samples, n * 8))
+        flat = iq.view(np.float32)
+        flat *= np.float32(AIRSPY_IQ_SCALE)
+        self._peak = max(self._peak, float(flat.max()), -float(flat.min()))
         return self._resampler.process(iq)
 
-    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
-                   buf_len: int = 262_144) -> None:
+    def _stream(self, callback: Callable[[np.ndarray], None], service: bool) -> None:
+        """Stream until cancel_async(), one callback per transfer (26 ms at 2.5 Msps)."""
         self._stop_evt.clear()
-        self._resampler.reset()
+        self._flush = True
 
         def _cb(transfer_ptr):
             if self._stop_evt.is_set():
                 return 1
             try:
+                if self._flush:
+                    self._flush = False
+                    self._resampler.reset()
                 iq = self._convert_transfer(transfer_ptr.contents)
                 if len(iq):
                     callback(iq)
-            except Exception:
+            except Exception:           # never let an exception cross into C
                 pass
             return 0
 
@@ -600,28 +642,32 @@ class AirspyDevice:
             raise RtlSdrError(f"Airspy failed to start streaming (error {ret}).")
         self._streaming = True
         try:
-            while not self._stop_evt.is_set():
+            while not self._stop_evt.wait(self.SERVICE_INTERVAL_S):
                 if int(self._lib.airspy_is_streaming(self._dev)) <= 0:
-                    if not self._stop_evt.is_set():
-                        raise RtlSdrError("Airspy stopped streaming (device disconnected or USB error).")
-                    break
-                self._stop_evt.wait(0.05)
+                    if self._stop_evt.is_set():
+                        break
+                    raise RtlSdrError("Airspy stopped streaming (device disconnected or USB error).")
+                if service:
+                    self._service_gain()
         finally:
-            self._streaming = False
             try:
                 self._lib.airspy_stop_rx(self._dev)
             except Exception:
                 pass
+            self._streaming = False
+
+    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
+                   buf_len: int = 262_144) -> None:
+        """Stream until cancel_async(). libairspy fixes the block size; buf_* are not used."""
+        self._stream(callback, service=True)
 
     def cancel_async(self) -> None:
+        # Only a request: airspy_stop_rx() waits for libairspy's threads, so calling it from
+        # their callback (read_iq) or from two threads at once is not safe. _stream() does it.
         self._stop_evt.set()
-        if self._streaming and self._dev and self._dev.value:
-            try:
-                self._lib.airspy_stop_rx(self._dev)
-            except Exception:
-                pass
 
     def read_iq(self, num_samples: int) -> np.ndarray:
+        """One-off read. Gain stays put, so the hops of a scan can be compared."""
         chunks: list[np.ndarray] = []
         got = 0
 
@@ -632,13 +678,16 @@ class AirspyDevice:
             if got >= num_samples:
                 self.cancel_async()
 
-        self.read_async(_collect)
+        self._stream(_collect, service=False)
         if not chunks:
             return np.empty(0, dtype=np.complex64)
         return np.concatenate(chunks)[:num_samples]
 
     def close(self) -> None:
         self.cancel_async()
+        deadline = time.monotonic() + 2.0
+        while self._streaming and time.monotonic() < deadline:
+            time.sleep(0.01)            # let _stream() stop the radio first
         if self._dev is not None and self._dev.value:
             if self._bias_on:
                 try:
@@ -648,6 +697,7 @@ class AirspyDevice:
                 self._bias_on = False
             self._lib.airspy_close(self._dev)
             self._dev = ctypes.c_void_p()
+            self._library._in_use.discard(self._serial)
 
 
 # ---------------------------------------------------------------------------
