@@ -746,6 +746,9 @@ class AirspyBackendTests(unittest.TestCase):
 
 
 class AirspyHfBackendTests(unittest.TestCase):
+    def tearDown(self):
+        sb.AirspyHfLibrary._in_use.clear()
+
     def test_states_tuning_gain_stream_unplug(self):
         self.assertEqual(sd.AirspyHfBackend(candidates_finder=lambda: []).probe().state, sd.DRIVER_MISSING)
         res = sd.AirspyHfBackend(
@@ -764,7 +767,11 @@ class AirspyHfBackendTests(unittest.TestCase):
         dev.set_center_freq(97_900_000)
         with self.assertRaises(rs.RtlSdrError):
             dev.set_center_freq(45_000_000)
-        # Gain (AGC + attenuation)
+        # Gain (AGC + attenuation): below 31 MHz only, on FM the radio sets its own
+        self.assertIsNone(dev.set_gain(False, 36.0))
+        self.assertIn("own gain", dev.gain_note_at(97_900_000))
+        dev.set_center_freq(1_090_000)
+        self.assertEqual(dev.gain_note_at(1_090_000), "")
         self.assertIsNone(dev.set_gain(True))
         self.assertEqual(fake.agc, 1)
         self.assertEqual(dev.set_gain(False, 36.0), 36.0)
@@ -782,6 +789,213 @@ class AirspyHfBackendTests(unittest.TestCase):
         with self.assertRaises(rs.RtlSdrError):
             dev2.read_async(lambda _c: None)
         dev2.close()
+
+    def test_blocks_are_long_enough_for_stereo_and_am_zoom(self):
+        from modules.am_live import FINE_FFT
+        dev = sb.AirspyHfLibrary(_FakeAirspyHfCDLL()).open(0)
+        dev.set_sample_rate(FS_IN)
+        chunks = []
+
+        def take(iq):
+            chunks.append(iq)
+            if len(chunks) == 3:
+                dev.cancel_async()
+
+        dev.read_async(take)
+        self.assertEqual(len(chunks), 3)
+        for iq in chunks:
+            self.assertGreaterEqual(len(iq), 4 * FINE_FFT - 512)
+        self.assertLess(max(map(len, chunks)) / FS_IN, 0.070)
+        dev.close()
+
+    def test_agc_command_is_sent_only_on_a_change(self):
+        fake = _FakeAirspyHfCDLL()
+        sent = []
+        fake.airspyhf_set_hf_agc = _CFunc(lambda _d, on: sent.append(int(on)) or 0)
+        dev = sb.AirspyHfLibrary(fake).open(0)
+        for auto, db in ((True, 0), (True, 0), (False, 48), (False, 42), (False, 36), (True, 0)):
+            dev.set_gain(auto, db)
+        self.assertEqual(sent, [1, 0, 1])
+        self.assertEqual(fake.att, 2)
+        dev.close()
+
+    def test_stop_is_never_called_from_the_callback(self):
+        fake = _FakeAirspyHfCDLL()
+        callers = []
+        stop = fake.airspyhf_stop
+        fake.airspyhf_stop = _CFunc(lambda d: (callers.append(threading.current_thread()), stop(d))[1])
+        dev = sb.AirspyHfLibrary(fake).open(0)
+        dev.read_async(lambda _iq: dev.cancel_async())
+        self.assertEqual(callers, [threading.current_thread()])     # once, by the reader
+        dev.close()
+
+    def test_scan_hops_share_one_stream(self):
+        fake = _FakeAirspyHfCDLL()
+        starts = []
+        start = fake.airspyhf_start
+        fake.airspyhf_start = _CFunc(lambda *a: (starts.append(1), start(*a))[1])
+        dev = sb.AirspyHfLibrary(fake).open(0)
+        dev.set_sample_rate(FS_IN)
+        for hz in (800_000, 1_400_000):
+            dev.set_center_freq(hz)
+            self.assertEqual(len(dev.read_iq(1000)), 1000)
+        self.assertEqual(len(starts), 1)
+        dev.close()
+        self.assertFalse(fake.streaming)
+        self.assertTrue(fake.closed)
+
+    def test_unplug_while_scanning(self):
+        dev = sb.AirspyHfLibrary(_FakeAirspyHfCDLL(unplug_after_chunks=2)).open(0)
+        with self.assertRaises(rs.RtlSdrError):
+            dev.read_iq(1_000_000)
+        dev.close()
+
+    def test_own_radio_stays_listed_while_open(self):
+        fake = _FakeAirspyHfCDLL()
+        lib = sb.AirspyHfLibrary(fake)
+        dev = lib.open(0)
+        fake.count = 0                          # libairspyhf leaves out a radio that is in use
+        self.assertEqual(lib.device_count(), 1)
+        with self.assertRaises(rs.RtlSdrError) as ctx:
+            lib.open(0)
+        self.assertIn("already in use", str(ctx.exception))
+        dev.close()
+        self.assertEqual(lib.device_count(), 0)
+
+    def test_empty_spectrum_does_not_count_as_noise_floor(self):
+        from modules.live_fm import LiveFmPipeline
+        rng = np.random.default_rng(1)
+        n = 65_536
+        noise = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * 0.01
+        noise = np.fft.fft(noise)
+        noise[np.abs(np.fft.fftfreq(n, 1 / FS_IN)) > 400_000] = 0       # what an HF+ delivers
+        tone = 0.2 * np.exp(2j * np.pi * 250_000 / FS_IN * np.arange(n))
+        iq = (np.fft.ifft(noise) + tone).astype(np.complex64)
+        full = tone + (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * 0.01
+        snr = {}
+        for name, x, usable in (("full", full, None), ("hf", iq, 748_000), ("old", iq, None)):
+            p = LiveFmPipeline()
+            p.set_usable(usable)
+            snr[name] = p.process(x.astype(np.complex64), 97_900_000).snr_db
+        self.assertAlmostEqual(snr["hf"], snr["full"], delta=1.5)
+        self.assertGreater(snr["old"], snr["full"] + 20)
+        from modules.multichannel import Channelizer        # Monitor measures its own SNR
+        mon = {name: Channelizer(97_650_000, {"a": (97_900_000, "fm")}, usable_hz=usable
+                                 ).channel_snr(x.astype(np.complex64))["a"]
+               for name, x, usable in (("full", full, None), ("hf", iq, 748_000))}
+        self.assertAlmostEqual(mon["hf"], mon["full"], delta=1.5)
+
+    def test_scan_hops_fit_the_bandwidth(self):
+        from modules import scanner as sc
+
+        class Source:
+            kind = "rtlsdr"
+            usable_hz = None
+
+            def __init__(self):
+                self.centers = []
+
+            def tune(self, c):
+                self.centers.append(c)
+
+            def spectrum(self):
+                return np.full(sc.FFT_N, -90.0, np.float32)
+
+        wide, narrow = Source(), Source()
+        narrow.usable_hz = 748_000
+        sc.quick_scan(wide)
+        sc.quick_scan(narrow)
+        self.assertEqual(wide.centers, sc.hop_centers())            # other radios: as before
+        for ch in sc.FM_BAND.channels():
+            self.assertLessEqual(min(abs(ch - c) for c in narrow.centers), 0.294 + 1e-6, ch)
+
+    def test_monitor_window_follows_the_selected_radio(self):
+        from unittest import mock
+        from PySide6.QtWidgets import QApplication
+        from modules.monitor import MonitorEngine
+        app = QApplication.instance() or QApplication([])
+        engine = MonitorEngine()
+        engine._start_live = lambda: None
+        engine.set_channels({"a": (97_100_000, "fm"), "b": (98_100_000, "fm")},
+                            {"a": False, "b": True}, focus_key="a")
+        self.assertTrue(engine.in_range("b"))
+        with mock.patch.object(sd, "selected_backend_id", lambda *_a: "airspyhf"):
+            engine.start("rtl")
+        self.assertTrue(engine.in_range("a"))
+        self.assertFalse(engine.in_range("b"))
+        with mock.patch.object(sd, "selected_backend_id", lambda *_a: ""):
+            engine.start("rtl")
+        self.assertTrue(engine.in_range("b"))
+        engine.stop()
+        _ = app
+
+    def test_fm_station_sits_whole_inside_the_bandwidth(self):
+        from modules import scanner as sc
+        from modules.multichannel import DongleSpec, park_center
+        from modules.rtlsdr_worker import RtlSdrWorker
+        from modules.wbfm import MAX_BANDWIDTH_HZ, OFFSET_HZ
+        hz = 100_300_000
+        offsets = {}
+        for name, lib_cls, fake in (("hf", sb.AirspyHfLibrary, _FakeAirspyHfCDLL(
+                rates=(912_000, 768_000), unplug_after_chunks=40)),
+                ("hackrf", sb.HackRfLibrary, _FakeHackRfCDLL(unplug_after_chunks=2))):
+            w = RtlSdrWorker(hz, library_factory=lambda c=lib_cls, f=fake: c(f, Path("/tmp/x.dll")))
+            w.run()
+            offsets[name] = hz - int(fake.freq)
+            self.assertEqual(w.pipeline.offset_hz, offsets[name])   # what a recording notes down
+        self.assertEqual(offsets, {"hf": 150_000, "hackrf": OFFSET_HZ})
+        self.assertLessEqual(offsets["hf"] + MAX_BANDWIDTH_HZ / 2, sb.AIRSPYHF_USABLE_HZ / 2)
+        with_hf = DongleSpec(usable_hz=748_000, offset_hz=150_000)
+        self.assertAlmostEqual(hz - park_center(hz, [hz], with_hf), 150_000, delta=12_500)
+        self.assertEqual(hz - park_center(hz, [hz]), OFFSET_HZ)
+
+        class Source:
+            fm_offset_hz = 150_000
+            centers = []
+
+            def tune(self, c):
+                self.centers.append(c)
+
+        sc.deep_dwell_live(Source(), 100.3, 0.0, None)
+        self.assertAlmostEqual(Source.centers[0], 100.15)
+
+    def test_gain_sweep_waits_for_the_radio_to_settle(self):
+        from modules.rtlsdr_worker import ASYNC_BUFFERS, RtlSdrWorker
+        w = RtlSdrWorker(1_090_000, library_factory=lambda: sb.AirspyHfLibrary(
+            _FakeAirspyHfCDLL(unplug_after_chunks=100)))
+        w.run()
+        w.queue.clear()
+        self.assertLess(w.budget_ms, 50)
+        self.assertGreaterEqual(w._in_flight() * w.budget_ms, 400)
+        w._gain_settle_s = 0.0                  # other radios: as before
+        self.assertEqual(w._in_flight(), ASYNC_BUFFERS)
+
+    def test_fm_tab_turns_manual_gain_off_and_says_why(self):
+        from PySide6.QtWidgets import QApplication
+        from modules.fm_tab import FmRadioTab
+        from modules.rtlsdr_worker import RtlSdrWorker
+        from rf_router import parse_address
+        app = QApplication.instance() or QApplication([])
+        notes = {}
+        for hz in (97_900_000, 1_090_000):
+            w = RtlSdrWorker(hz, library_factory=lambda: sb.AirspyHfLibrary(
+                _FakeAirspyHfCDLL(unplug_after_chunks=2)))
+            w.run()
+            notes[hz] = w.caps["gain_note"]
+        self.assertEqual(notes[1_090_000], "")
+        tab = FmRadioTab(parse_address("rf.fm.97.9"), auto_start=False)
+        tab.gain_auto_check.setChecked(False)
+        self.assertTrue(tab.gain_slider.isEnabled())
+        tab._set_caps({"gain_note": notes[97_900_000]})
+        for w in (tab.gain_slider, tab.gain_auto_check, tab.optimize_gain_button):
+            self.assertFalse(w.isEnabled())
+            self.assertIn("own gain", w.toolTip())
+        self.assertEqual(tab.gain_label.text(), "AGC")
+        tab._set_caps({})
+        for w in (tab.gain_slider, tab.gain_auto_check, tab.optimize_gain_button):
+            self.assertTrue(w.isEnabled())
+        tab.close()
+        _ = app
 
 
 class HackRfBackendTests(unittest.TestCase):
@@ -1180,6 +1394,7 @@ class WorkerIntegrationTests(unittest.TestCase):
         from modules.rtlsdr_worker import RtlSdrWorker
 
         self.addCleanup(sb.AirspyLibrary._in_use.clear)
+        self.addCleanup(sb.AirspyHfLibrary._in_use.clear)
         self.addCleanup(sb.SdrPlayLibrary._in_use.clear)
         path = Path("/tmp/fake.dll")
         for name, lib_cls, fake_cls in (
