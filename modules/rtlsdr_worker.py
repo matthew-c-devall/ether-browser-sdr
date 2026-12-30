@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import collections
+import math
 import os
 import threading
 import time
@@ -22,7 +23,7 @@ from PySide6.QtCore import QThread, Signal
 from modules.live_fm import LiveFmPipeline
 from modules import sdr_devices
 from modules.rtlsdr_source import RtlSdrError, RtlSdrLibrary, iq_from_u8
-from modules.wbfm import DEFAULT_BANDWIDTH_HZ, FS_IN
+from modules.wbfm import DEFAULT_BANDWIDTH_HZ, FS_IN, OFFSET_HZ
 from modules.fm_reception import GainSweep, clip_fraction, rms_counts
 from modules.spectrum import estimate_snr
 
@@ -107,6 +108,7 @@ class RtlSdrWorker(QThread):
         self._blend = bool(stereo_blend)
         self._ppm = int(ppm)
         self._bias = bool(bias_tee)
+        self._gain_settle_s = 0.0       # from the device
         self._sweep_request = None      # list of gains to sweep, or "cancel"
         self.sweep: GainSweep | None = None
         self.caps = {"bias_tee": False, "ppm": False}
@@ -250,6 +252,14 @@ class RtlSdrWorker(QThread):
         thread.start()
         return thread
 
+    def _stream_error(self) -> RtlSdrError:
+        """Why the stream ended. Driver errors already name the radio (Airspy, SDRplay...)."""
+        exc = self._reader_error
+        if isinstance(exc, RtlSdrError):
+            return RtlSdrError(str(exc))
+        return RtlSdrError(f"The SDR stopped streaming: {exc}" if exc is not None
+                           else "The SDR stopped streaming.")
+
     # -- DSP thread helpers ---------------------------------------------------------
     def _apply_ppm(self, device, ppm: int) -> int:
         if self.caps.get("ppm") and hasattr(device, "set_freq_correction"):
@@ -286,7 +296,10 @@ class RtlSdrWorker(QThread):
 
     def _in_flight(self) -> int:
         """Chunks already captured at the old gain: queued here plus librtlsdr's USB buffers."""
-        return len(self.queue) + (ASYNC_BUFFERS if self.active_read_mode == "async" else 0)
+        blocks = ASYNC_BUFFERS if self.active_read_mode == "async" else 0
+        # Some radios also need a moment (gain_settle_s) before the new gain can be measured.
+        settle = math.ceil(self._gain_settle_s * 1000 / max(1.0, self.budget_ms))
+        return len(self.queue) + max(blocks, settle)
 
     def _sweep_step(self, device, pipeline, raw, iq, freq, result, applied_gain):
         sweep = self.sweep
@@ -334,12 +347,18 @@ class RtlSdrWorker(QThread):
             device = lib.open(self.device_index)
             device.set_sample_rate(FS_IN)
             pipeline = self.pipeline = (self.pipeline_factory() if self.pipeline_factory
-                                        else LiveFmPipeline())
+                                        else LiveFmPipeline(offset_hz=getattr(
+                                            device, "fm_offset_hz", OFFSET_HZ)))
+            if hasattr(pipeline, "set_usable"):
+                pipeline.set_usable(getattr(device, "usable_hz", None))
             with self._lock:
                 pipeline.set_bandwidth(self._bandwidth)
                 if self._edges:
                     pipeline.set_edges(*self._edges)
                 eq, blend, ppm, bias = self._eq, self._blend, self._ppm, self._bias
+                freq = self._freq
+            self._gain_settle_s = float(getattr(device, "gain_settle_s", 0.0))
+            gain_note_at = getattr(device, "gain_note_at", None)
             pipeline.demod.set_equalizer(eq)
             pipeline.demod.blend_enabled = blend
             applied_eq, applied_blend = eq, blend
@@ -349,6 +368,7 @@ class RtlSdrWorker(QThread):
                 "ppm": bool(getattr(device, "supports_ppm", hasattr(device, "set_freq_correction"))),
                 "ppm_note": str(getattr(device, "ppm_note", "")),
                 "auto_gain": bool(getattr(device, "supports_auto_gain", True)),
+                "gain_note": gain_note_at(freq) if gain_note_at is not None else "",
                 "experimental": bool(getattr(device, "experimental", False)),
             }
             applied_ppm = self._apply_ppm(device, ppm)
@@ -378,9 +398,7 @@ class RtlSdrWorker(QThread):
                 raw = self.queue.get(0.25)
                 if raw is None:
                     if self._reader_done.is_set() and not self._stop.is_set():
-                        if self._reader_error is not None:
-                            raise RtlSdrError(f"RTL-SDR stopped streaming: {self._reader_error}")
-                        raise RtlSdrError("RTL-SDR stopped streaming.")
+                        raise self._stream_error()
                     continue
                 with self._lock:
                     freq, gain, bw = self._freq, self._gain, self._bandwidth
@@ -456,7 +474,7 @@ class RtlSdrWorker(QThread):
         except RtlSdrError as exc:
             self.failed.emit(self.generation, str(exc))
         except Exception as exc:  # keep the GUI alive whatever happens
-            self.failed.emit(self.generation, f"RTL-SDR stopped: {exc}")
+            self.failed.emit(self.generation, f"The SDR stopped: {exc}")
         finally:
             self._stop.set()
             if device is not None and self.bias_tee_on:

@@ -84,6 +84,7 @@ class RadioSettingsDialog(QDialog):
         self.sweep_bar.setRange(0, 100)
         self.sweep_bar.setValue(0)
         g.addWidget(self.sweep_bar)
+        self._gain_note = ""
         self.sweep_label = QLabel("")
         self.sweep_label.setWordWrap(True)
         self.sweep_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -186,7 +187,11 @@ class RadioSettingsDialog(QDialog):
         self.sync_edges()
         caps = self.tab.radio_caps()
         sweeping = self.tab.is_gain_sweeping()
-        self.optimize_button.setEnabled(not sweeping)
+        gain_note = caps.get("gain_note") or ""
+        self.optimize_button.setEnabled(not sweeping and not gain_note)
+        if gain_note or self._gain_note:
+            self.sweep_label.setText(gain_note)
+        self._gain_note = gain_note
         self.cancel_button.setEnabled(sweeping)
         self.bias_check.blockSignals(True)
         self.bias_check.setChecked(bool(self.tab.bias_tee()))

@@ -94,7 +94,8 @@ class MonitorWorker(RtlSdrWorker):
                         applied_center = center
                         self.queue.clear()
                     channelizer = Channelizer(center, inside, am_settings=am_settings, muted=muted,
-                                              previous=channelizer)
+                                              previous=channelizer,
+                                              usable_hz=getattr(device, "usable_hz", None))
                     if not reader_started:
                         device.reset_buffer()
                         reader = self._start_reader(device)
@@ -105,7 +106,7 @@ class MonitorWorker(RtlSdrWorker):
                 raw = self.queue.get(0.25)
                 if raw is None:
                     if reader_started and self._reader_done.is_set():
-                        raise RtlSdrError("RTL-SDR stopped streaming.")
+                        raise self._stream_error()
                     continue
                 t0 = time.perf_counter()
                 iq = raw if not isinstance(raw, (bytes, bytearray)) else iq_from_u8(raw)
@@ -135,7 +136,7 @@ class MonitorWorker(RtlSdrWorker):
         except RtlSdrError as exc:
             self.failed.emit(self.generation, str(exc))
         except Exception as exc:
-            self.failed.emit(self.generation, f"RTL-SDR stopped: {exc}")
+            self.failed.emit(self.generation, f"The SDR stopped: {exc}")
         finally:
             self._stop.set()
             if device is not None:

@@ -286,6 +286,7 @@ class MonitorEngine(QObject):
 
     def __init__(self, parent=None, dongles: list[DongleSpec] | None = None) -> None:
         super().__init__(parent)
+        self._auto_dongle = not dongles     # follow the selected SDR
         self.dongles = dongles or [DongleSpec()]
         self.source = "sim"
         self.dwell_s = 2.0
@@ -379,11 +380,28 @@ class MonitorEngine(QObject):
     def start(self, source: str = "sim") -> None:
         self.stop()
         self.source = source
+        self._match_dongle()
         if source == "sim":
             self._timer.start()
             self._sim_step()
         else:
             self._start_live()
+
+    def _match_dongle(self) -> None:
+        """Use the selected SDR's bandwidth, and park again if that changes the window."""
+        if not self._auto_dongle:
+            return
+        from modules.sdr_devices import active_window
+        spec = DongleSpec()
+        if self.source != "sim" and self.library_factory is None:     # else not the selected SDR
+            usable, offset = active_window()
+            spec = DongleSpec(usable_hz=usable, offset_hz=offset)
+        if spec == self.dongles[0]:
+            return
+        self.dongles = [spec]
+        if self.park is not None:
+            self.set_channels(self.channels, self.muted, self.focus_key, self.am_settings)
+            self.mutes_changed.emit(dict(self.muted))
 
     # -- recording (what is actually playing: the mix of unmuted tiles) -----------------
     def is_recording(self) -> bool:

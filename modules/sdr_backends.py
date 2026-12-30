@@ -1,9 +1,10 @@
 r"""Direct ctypes backends for non-RTL SDRs (v3.8.8, Part B).
 
-Every backend here is marked **experimental** (untested on real Windows
-hardware). Each implements the same Library / Device contract that
-RtlSdrWorker, MonitorWorker, Scanner, and IqRecorder already expect from
-modules.rtlsdr_source:
+Every backend here is marked **experimental**. SDRplay has been tried with a real RSP1A
+and Airspy with a real R2 and a real HF+ Discovery, all on Windows; HackRF is untested on
+real hardware.
+Each implements the same Library / Device contract that RtlSdrWorker, MonitorWorker,
+Scanner, and IqRecorder already expect from modules.rtlsdr_source:
 
 * lib.device_count(), lib.device_name(index), lib.open(index)
 * device.set_sample_rate(hz), device.sample_rate()
@@ -13,10 +14,14 @@ modules.rtlsdr_source:
   device.cancel_async(), device.reset_buffer(), device.close()
 * Capability flags: supports_async, supports_bias_tee, supports_ppm,
   supports_auto_gain, bias_tee_note, ppm_note, experimental
+* Optional: usable_hz (captured bandwidth, when it is less than the output rate suggests),
+  fm_offset_hz (how far below an FM station to tune), gain_settle_s and gain_note_at(hz)
+  (why manual gain does nothing there, or "")
 
 Every backend delivers np.complex64 chunks normalized to about -1..1 at the
 requested output sample rate (1.92 Msps for Ether Browser FM/AM pipelines),
-resampling internally when the hardware native sample rate differs.
+resampling internally when the hardware native sample rate differs (SDRplay
+uses the API's own decimation instead).
 
 Nothing here imports Qt.
 """
@@ -26,9 +31,12 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+import queue
 import sys
 import threading
+import time
 from collections.abc import Callable
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -113,74 +121,56 @@ def iq_from_i16_split(xi, xq) -> np.ndarray:
 class StreamingResampler:
     """Phase-continuous complex64 resampler from hardware rate to DSP rate.
 
-    Pass-through when fs_in == fs_out. When downsampling, applies a
-    lightweight windowed-sinc FIR anti-aliasing filter with overlap state
-    before linear fractional interpolation.
+    Pass-through when fs_in == fs_out. Otherwise a rational (up L, down M) polyphase FIR:
+    flat to 0.44 of the lower rate, about 70 dB down from 0.56 of it. Input is taken in
+    frames of M samples, each giving L output samples; the remainder waits for the next call.
     """
 
-    def __init__(self, fs_in: float, fs_out: float = FS_IN, taps: int = 31) -> None:
+    STOPBAND_DB = 70.0
+    TRANSITION = 0.115              # width of the filter's skirt, as a share of the lower rate
+
+    def __init__(self, fs_in: float, fs_out: float = FS_IN) -> None:
         self.fs_in = float(fs_in)
         self.fs_out = float(fs_out)
         self.passthrough = int(round(self.fs_in)) == int(round(self.fs_out))
-        self._step = self.fs_in / self.fs_out
-        self._pos = 0.0
-        self._last: np.complex64 | None = None
-        if not self.passthrough and self.fs_in > self.fs_out:
-            cutoff = 0.45 * self.fs_out
-            n = int(taps) | 1
-            t = np.arange(n, dtype=np.float64) - (n - 1) / 2.0
-            h = (2.0 * cutoff / self.fs_in) * np.sinc(2.0 * cutoff / self.fs_in * t)
-            h *= np.hanning(n)
-            self._h = (h / np.sum(h)).astype(np.float32)
-            self._zi = np.zeros(n - 1, dtype=np.complex64)
-        else:
-            self._h = None
-            self._zi = None
+        self._buf: np.ndarray | None = None         # filter history + samples not used yet
+        if self.passthrough:
+            return
+        ratio = Fraction(int(round(self.fs_out)), int(round(self.fs_in))).limit_denominator(4096)
+        self._up, self._down = ratio.numerator, ratio.denominator
+        low = min(self.fs_in, self.fs_out) / self.fs_in         # lower rate, in cycles/sample
+        taps = int(np.ceil((self.STOPBAND_DB - 8.0)
+                           / (2.285 * 2.0 * np.pi * self.TRANSITION * low)))
+        self._history = taps
+        # Column m holds the filter for output m of a frame, taken at input time m * M / L.
+        t = (np.arange(taps + self._down)[:, None] - taps / 2.0
+             - np.arange(self._up)[None, :] * self._down / self._up)
+        beta = 0.1102 * (self.STOPBAND_DB - 8.7)
+        window = np.i0(beta * np.sqrt(np.clip(1.0 - (2.0 * t / taps) ** 2, 0.0, None)))
+        h = np.where(np.abs(t) <= taps / 2.0, np.sinc(low * t) * window, 0.0)
+        self._h = (h / h.sum(axis=0)).astype(np.float32)
 
     def reset(self) -> None:
-        self._pos = 0.0
-        self._last = None
-        if self._zi is not None:
-            self._zi[:] = 0
+        self._buf = None
 
     def process(self, iq: np.ndarray) -> np.ndarray:
         x = np.asarray(iq, dtype=np.complex64)
-        if len(x) == 0:
+        if len(x) == 0 or self.passthrough:
             return x
-        if self.passthrough:
-            return x
-        if self._h is not None:
-            buf = np.concatenate((self._zi, x))
-            yr = np.convolve(buf.real, self._h, mode="valid")
-            yi = np.convolve(buf.imag, self._h, mode="valid")
-            self._zi = buf[len(buf) - len(self._zi):].copy()
-            x = (yr + 1j * yi).astype(np.complex64)
-        if self._last is not None:
-            x_ext = np.empty(len(x) + 1, dtype=np.complex64)
-            x_ext[0] = self._last
-            x_ext[1:] = x
-            offset = 1.0
-        else:
-            x_ext = x
-            offset = 0.0
-        self._last = x[-1]
-        n_ext = len(x_ext)
-        start = self._pos + offset
-        max_idx = n_ext - 1.0
-        if start >= max_idx:
-            self._pos = start - max_idx
+        if self._buf is None:       # start as if the first sample had always been there
+            self._buf = np.full(self._history, x[0], dtype=np.complex64)
+        buf = np.concatenate((self._buf, x))
+        frames = (len(buf) - self._history) // self._down
+        if frames <= 0:
+            self._buf = buf
             return np.empty(0, dtype=np.complex64)
-        count = int(np.floor((max_idx - start) / self._step)) + 1
-        positions = start + np.arange(count, dtype=np.float64) * self._step
-        positions = positions[positions < max_idx]
-        if len(positions) == 0:
-            self._pos = start - max_idx
-            return np.empty(0, dtype=np.complex64)
-        self._pos = float(positions[-1] + self._step - max_idx)
-        idx = positions.astype(np.int64)
-        frac = (positions - idx).astype(np.float32)
-        out = x_ext[idx] * (np.float32(1.0) - frac) + x_ext[idx + 1] * frac
-        return out.astype(np.complex64, copy=False)
+        self._buf = buf[frames * self._down:].copy()
+        width = self._history + self._down
+        out = np.empty((frames, self._up), dtype=np.complex64)
+        for part, dest in ((buf.real, out.real), (buf.imag, out.imag)):
+            rows = np.lib.stride_tricks.sliding_window_view(part, width)[::self._down][:frames]
+            dest[:] = np.ascontiguousarray(rows) @ self._h
+        return out.ravel()
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +314,13 @@ AIRSPY_ENV_DLL = "ETHER_BROWSER_AIRSPY_DLL"
 AIRSPY_SAMPLE_FLOAT32_IQ = 0
 AIRSPY_SAMPLE_INT16_IQ = 2
 AIRSPY_FREQ_RANGES = [(24_000_000, 1_750_000_000)]
+AIRSPY_MAX_LEVEL = 21               # libairspy's linearity gain steps: 0-21, about 4 dB apart
+AIRSPY_AUTO_LEVEL = 12              # where automatic gain starts
+AIRSPY_AUTO_MAX_LEVEL = 18          # more gain than this adds overload risk but hardly any SNR
+AIRSPY_GAIN_STEP = 2.3              # spreads the steps over the UI's 0-49.6 gain scale
+# libairspy's I/Q reaches only about 0.36 when an R2 starts to overload (measured on strong and
+# weak FM stations). Scaled so that this is full scale, as the overload meter expects.
+AIRSPY_IQ_SCALE = 1.0 / 0.36
 
 
 class AirspyTransfer(ctypes.Structure):
@@ -382,6 +379,9 @@ class AirspyLibrary:
 
     backend_id = "airspy"
     experimental = True
+    # Serial numbers this process has open. libairspy can't list a radio that is in use, so
+    # without this the Airspy would look unplugged while it is playing.
+    _in_use: set[int] = set()
 
     def __init__(self, cdll, path: Path | None = None,
                  skipped_paths: list[tuple[Path, str]] | None = None) -> None:
@@ -430,9 +430,8 @@ class AirspyLibrary:
             return []
         buf = (ctypes.c_uint64 * 16)()
         count = int(self.lib.airspy_list_devices(buf, 16))
-        if count <= 0:
-            return []
-        return [int(buf[i]) for i in range(min(count, 16))]
+        listed = [int(buf[i]) for i in range(max(0, min(count, 16)))]
+        return listed + [sn for sn in sorted(self._in_use) if sn not in listed]
 
     def device_count(self) -> int:
         if self.has_list:
@@ -452,25 +451,37 @@ class AirspyLibrary:
     def open(self, index: int = 0) -> "AirspyDevice":
         handle = ctypes.c_void_p()
         sns = self.serials()
-        if self.has_open_sn and 0 <= index < len(sns):
-            ret = int(self.lib.airspy_open_sn(ctypes.byref(handle), sns[index]))
+        serial = sns[index] if 0 <= index < len(sns) else None
+        if serial is not None and serial in self._in_use:
+            raise RtlSdrError("The Airspy R2/Mini is already in use by Ether Browser.")
+        if self.has_open_sn and serial is not None:
+            ret = int(self.lib.airspy_open_sn(ctypes.byref(handle), serial))
         else:
             ret = int(self.lib.airspy_open(ctypes.byref(handle)))
         if ret != 0 or not handle.value:
             raise RtlSdrError(
                 f"Couldn't open Airspy R2/Mini (error {ret}). Close other SDR apps "
                 "(SDR#, SDR++) and check the USB driver.")
-        return AirspyDevice(self, handle, index)
+        device = AirspyDevice(self, handle, index, serial)
+        if serial is not None:
+            self._in_use.add(serial)
+        return device
 
 
 class AirspyDevice:
     experimental = True
     supports_async = True
     supports_ppm = False
-    supports_auto_gain = False
+    supports_auto_gain = True
     ppm_note = "Hardware ppm correction is not supported on Airspy R2/Mini."
 
-    def __init__(self, library: AirspyLibrary, handle: ctypes.c_void_p, index: int) -> None:
+    SERVICE_INTERVAL_S = 0.05
+    AUTO_INTERVAL_S = 0.2           # time for a gain step to show up in the samples
+    AUTO_LESS_ABOVE = 0.92          # peak sample: close to overload, one step down
+    AUTO_MORE_BELOW = 0.45          # a step is at most x1.85, so this can't overshoot
+
+    def __init__(self, library: AirspyLibrary, handle: ctypes.c_void_p, index: int,
+                 serial: int | None = None) -> None:
         self._library = library
         self._lib = library.lib
         self._dev = handle
@@ -482,7 +493,13 @@ class AirspyDevice:
         self._bias_on = False
         self._stop_evt = threading.Event()
         self._streaming = False
-        self._gain_level = 12
+        self._serial = serial
+        self._lock = threading.RLock()      # gain is set from the DSP and the reader thread
+        self._flush = False
+        self._auto = True
+        self._gain_level = AIRSPY_AUTO_LEVEL
+        self._peak = 0.0                    # largest sample since the last automatic step
+        self._last_auto = 0.0
         self._sample_type = AIRSPY_SAMPLE_FLOAT32_IQ
         self._lib.airspy_set_sample_type(self._dev, self._sample_type)
 
@@ -528,6 +545,7 @@ class AirspyDevice:
             "or an upconverter like SpyVerter.")
         self._check(int(self._lib.airspy_set_freq(self._dev, int(hz))), "tune")
         self._freq_hz = int(hz)
+        self._flush = True
 
     def center_freq(self) -> int:
         return self._freq_hz
@@ -551,43 +569,74 @@ class AirspyDevice:
         return f"{name}, native {self._native_rate / 1e6:.2f} Msps (experimental)"
 
     def tuner_gains_db(self) -> list[float]:
-        return [float(i) for i in range(22)]
+        return [round(i * AIRSPY_GAIN_STEP, 1) for i in range(AIRSPY_MAX_LEVEL + 1)]
 
-    def set_gain(self, auto: bool, gain_db: float = 12.0) -> float | None:
-        level = 12 if auto else max(0, min(21, int(round(float(gain_db)))))
+    def _set_level(self, level: int) -> None:
         if self._library.has_linearity:
             self._check(int(self._lib.airspy_set_linearity_gain(self._dev, level)), "set gain")
         self._gain_level = level
-        return None if auto else float(level)
+        self._peak = 0.0
+        self._last_auto = time.monotonic()
+
+    def set_gain(self, auto: bool, gain_db: float = 28.0) -> float | None:
+        with self._lock:
+            self._auto = bool(auto)
+            level = AIRSPY_AUTO_LEVEL if auto else max(
+                0, min(AIRSPY_MAX_LEVEL, int(round(float(gain_db) / AIRSPY_GAIN_STEP))))
+            self._set_level(level)
+            return None if auto else round(level * AIRSPY_GAIN_STEP, 1)
+
+    def _service_gain(self) -> None:
+        """Automatic gain: as much as fits without overload. Never raises."""
+        with self._lock:
+            if not self._auto or time.monotonic() - self._last_auto < self.AUTO_INTERVAL_S:
+                return
+            peak, self._peak = self._peak, 0.0
+            level = self._gain_level
+            if peak > self.AUTO_LESS_ABOVE:
+                level -= 1
+            elif 0.0 < peak < self.AUTO_MORE_BELOW:
+                level += 1
+            level = max(0, min(AIRSPY_AUTO_MAX_LEVEL, level))
+            try:
+                if level != self._gain_level:
+                    self._set_level(level)
+                self._last_auto = time.monotonic()
+            except RtlSdrError:
+                pass                # tried again at the next interval
 
     def reset_buffer(self) -> None:
-        self._resampler.reset()
+        self._flush = True          # the callback resets the resampler, which it alone uses
 
     def _convert_transfer(self, transfer: AirspyTransfer) -> np.ndarray:
         n = int(transfer.sample_count)
         if n <= 0 or not transfer.samples:
             return np.empty(0, dtype=np.complex64)
         if transfer.sample_type == AIRSPY_SAMPLE_INT16_IQ:
-            raw = ctypes.string_at(transfer.samples, n * 4)
-            iq = iq_from_i16_interleaved(raw)
+            iq = iq_from_i16_interleaved(ctypes.string_at(transfer.samples, n * 4))
         else:
-            raw = ctypes.string_at(transfer.samples, n * 8)
-            iq = iq_from_f32(raw)
+            iq = iq_from_f32(ctypes.string_at(transfer.samples, n * 8))
+        flat = iq.view(np.float32)
+        flat *= np.float32(AIRSPY_IQ_SCALE)
+        self._peak = max(self._peak, float(flat.max()), -float(flat.min()))
         return self._resampler.process(iq)
 
-    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
-                   buf_len: int = 262_144) -> None:
+    def _stream(self, callback: Callable[[np.ndarray], None], service: bool) -> None:
+        """Stream until cancel_async(), one callback per transfer (26 ms at 2.5 Msps)."""
         self._stop_evt.clear()
-        self._resampler.reset()
+        self._flush = True
 
         def _cb(transfer_ptr):
             if self._stop_evt.is_set():
                 return 1
             try:
+                if self._flush:
+                    self._flush = False
+                    self._resampler.reset()
                 iq = self._convert_transfer(transfer_ptr.contents)
                 if len(iq):
                     callback(iq)
-            except Exception:
+            except Exception:           # never let an exception cross into C
                 pass
             return 0
 
@@ -597,28 +646,32 @@ class AirspyDevice:
             raise RtlSdrError(f"Airspy failed to start streaming (error {ret}).")
         self._streaming = True
         try:
-            while not self._stop_evt.is_set():
+            while not self._stop_evt.wait(self.SERVICE_INTERVAL_S):
                 if int(self._lib.airspy_is_streaming(self._dev)) <= 0:
-                    if not self._stop_evt.is_set():
-                        raise RtlSdrError("Airspy stopped streaming (device disconnected or USB error).")
-                    break
-                self._stop_evt.wait(0.05)
+                    if self._stop_evt.is_set():
+                        break
+                    raise RtlSdrError("Airspy stopped streaming (device disconnected or USB error).")
+                if service:
+                    self._service_gain()
         finally:
-            self._streaming = False
             try:
                 self._lib.airspy_stop_rx(self._dev)
             except Exception:
                 pass
+            self._streaming = False
+
+    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
+                   buf_len: int = 262_144) -> None:
+        """Stream until cancel_async(). libairspy fixes the block size; buf_* are not used."""
+        self._stream(callback, service=True)
 
     def cancel_async(self) -> None:
+        # Only a request: airspy_stop_rx() waits for libairspy's threads, so calling it from
+        # their callback (read_iq) or from two threads at once is not safe. _stream() does it.
         self._stop_evt.set()
-        if self._streaming and self._dev and self._dev.value:
-            try:
-                self._lib.airspy_stop_rx(self._dev)
-            except Exception:
-                pass
 
     def read_iq(self, num_samples: int) -> np.ndarray:
+        """One-off read. Gain stays put, so the hops of a scan can be compared."""
         chunks: list[np.ndarray] = []
         got = 0
 
@@ -629,13 +682,16 @@ class AirspyDevice:
             if got >= num_samples:
                 self.cancel_async()
 
-        self.read_async(_collect)
+        self._stream(_collect, service=False)
         if not chunks:
             return np.empty(0, dtype=np.complex64)
         return np.concatenate(chunks)[:num_samples]
 
     def close(self) -> None:
         self.cancel_async()
+        deadline = time.monotonic() + 2.0
+        while self._streaming and time.monotonic() < deadline:
+            time.sleep(0.01)            # let _stream() stop the radio first
         if self._dev is not None and self._dev.value:
             if self._bias_on:
                 try:
@@ -645,6 +701,7 @@ class AirspyDevice:
                 self._bias_on = False
             self._lib.airspy_close(self._dev)
             self._dev = ctypes.c_void_p()
+            self._library._in_use.discard(self._serial)
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +710,16 @@ class AirspyDevice:
 
 AIRSPYHF_ENV_DLL = "ETHER_BROWSER_AIRSPYHF_DLL"
 AIRSPYHF_FREQ_RANGES = [(9_000, 31_000_000), (60_000_000, 260_000_000)]
+AIRSPYHF_VHF_HZ = 60_000_000        # from here up the attenuator and HF AGC are not in use
+AIRSPYHF_USABLE = 0.82              # flat share of the native rate (measured on a Discovery)
+AIRSPYHF_USABLE_HZ = 748_000        # ... at 912 ksps, the rate used when the radio offers it
+# FM tuning offset. The usual 250 kHz would put the upper part of a strong station beyond the
+# edge (7-9 dB worse stereo quality on one); the HF+ has no DC spike to keep away from.
+AIRSPYHF_FM_OFFSET_HZ = 150_000
+# Samples per block at the output rate (34 ms). libairspyhf delivers 4.5 ms at a time, too
+# little for the stereo quality measurement (so FM stayed mono) and for the AM zoom.
+AIRSPYHF_BLOCK = 65_536
+AIRSPYHF_STALL_S = 5.0              # the first samples on HF take almost 2 s to arrive
 
 
 class AirspyHfTransfer(ctypes.Structure):
@@ -707,6 +774,7 @@ class AirspyHfLibrary:
 
     backend_id = "airspyhf"
     experimental = True
+    _in_use: set[int] = set()           # as in AirspyLibrary: an open radio is not listed
 
     def __init__(self, cdll, path: Path | None = None,
                  skipped_paths: list[tuple[Path, str]] | None = None) -> None:
@@ -752,9 +820,8 @@ class AirspyHfLibrary:
     def serials(self) -> list[int]:
         buf = (ctypes.c_uint64 * 16)()
         count = int(self.lib.airspyhf_list_devices(buf, 16))
-        if count <= 0:
-            return []
-        return [int(buf[i]) for i in range(min(count, 16))]
+        listed = [int(buf[i]) for i in range(max(0, min(count, 16)))]
+        return listed + [sn for sn in sorted(self._in_use) if sn not in listed]
 
     def device_count(self) -> int:
         return len(self.serials())
@@ -768,14 +835,20 @@ class AirspyHfLibrary:
     def open(self, index: int = 0) -> "AirspyHfDevice":
         handle = ctypes.c_void_p()
         sns = self.serials()
-        if self.has_open_sn and 0 <= index < len(sns):
-            ret = int(self.lib.airspyhf_open_sn(ctypes.byref(handle), sns[index]))
+        serial = sns[index] if 0 <= index < len(sns) else None
+        if serial is not None and serial in self._in_use:
+            raise RtlSdrError("The Airspy HF+ is already in use by Ether Browser.")
+        if self.has_open_sn and serial is not None:
+            ret = int(self.lib.airspyhf_open_sn(ctypes.byref(handle), serial))
         else:
             ret = int(self.lib.airspyhf_open(ctypes.byref(handle)))
         if ret != 0 or not handle.value:
             raise RtlSdrError(
                 f"Couldn't open Airspy HF+ (error {ret}). Close other SDR apps and check USB.")
-        return AirspyHfDevice(self, handle, index)
+        device = AirspyHfDevice(self, handle, index, serial)
+        if serial is not None:
+            self._in_use.add(serial)
+        return device
 
 
 class AirspyHfDevice:
@@ -787,17 +860,34 @@ class AirspyHfDevice:
     bias_tee_note = "Airspy HF+ does not have a software-switched bias-tee."
     ppm_note = "Hardware ppm correction is not used on Airspy HF+ (factory TCXO)."
 
-    def __init__(self, library: AirspyHfLibrary, handle: ctypes.c_void_p, index: int) -> None:
+    SERVICE_INTERVAL_S = 0.05
+    fm_offset_hz = AIRSPYHF_FM_OFFSET_HZ
+    gain_settle_s = 0.4             # bursts of noise for up to 0.3 s after a gain change on HF
+
+    def __init__(self, library: AirspyHfLibrary, handle: ctypes.c_void_p, index: int,
+                 serial: int | None = None) -> None:
         self._library = library
         self._lib = library.lib
         self._dev = handle
         self.index = index
+        self._serial = serial
         self._freq_hz = 1_000_000
         self._out_rate = FS_IN
         self._native_rate = 768_000
         self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+        self._auto: bool | None = None      # what the radio's AGC was last set to
         self._stop_evt = threading.Event()
         self._streaming = False
+        self._lock = threading.RLock()      # start, stop and close come from several threads
+        self._flush = False
+        self._last_samples = 0.0
+        self._blocks: queue.Queue = queue.Queue(maxsize=64)      # read_iq() only
+        self._rest = np.empty(0, dtype=np.complex64)
+
+    @property
+    def usable_hz(self) -> int:
+        """Bandwidth that is really received; the rest of the output rate is empty."""
+        return int(AIRSPYHF_USABLE * self._native_rate)
 
     def _check(self, ret: int, what: str) -> None:
         if ret != 0:
@@ -827,6 +917,7 @@ class AirspyHfDevice:
         _check_freq_ranges(int(hz), AIRSPYHF_FREQ_RANGES, "Airspy HF+")
         self._check(int(self._lib.airspyhf_set_freq(self._dev, int(hz))), "tune")
         self._freq_hz = int(hz)
+        self.reset_buffer()
 
     def center_freq(self) -> int:
         return self._freq_hz
@@ -837,90 +928,157 @@ class AirspyHfDevice:
     def tuner_gains_db(self) -> list[float]:
         return [float(i * 6) for i in range(9)]
 
+    def gain_note_at(self, hz: int) -> str:
+        """Why manual gain does nothing at this frequency ("" where it works)."""
+        if int(hz) < AIRSPYHF_VHF_HZ:
+            return ""
+        return ("The Airspy HF+ sets its own gain above 60 MHz (FM broadcast). "
+                "Manual gain works on AM and shortwave only.")
+
     def set_gain(self, auto: bool, gain_db: float = 48.0) -> float | None:
+        # Only on a change: the radio restarts its AGC on every such command, which costs
+        # over a second of silence on HF and can leave the level far too low.
+        if self._library.has_agc and self._auto != bool(auto):
+            self._check(int(self._lib.airspyhf_set_hf_agc(self._dev, 1 if auto else 0)),
+                        "auto gain" if auto else "manual gain")
+            self._auto = bool(auto)
         if auto:
-            if self._library.has_agc:
-                self._check(int(self._lib.airspyhf_set_hf_agc(self._dev, 1)), "auto gain")
             return None
-        if self._library.has_agc:
-            self._check(int(self._lib.airspyhf_set_hf_agc(self._dev, 0)), "manual gain")
         clamped = max(0.0, min(48.0, float(gain_db)))
         att_step = max(0, min(8, int(round((48.0 - clamped) / 6.0))))
         if self._library.has_att:
             self._check(int(self._lib.airspyhf_set_hf_att(self._dev, att_step)), "set attenuation")
-        return float(48 - att_step * 6)
+        # Sent on VHF too, ready for the next HF station, but it changes nothing there.
+        return None if self.gain_note_at(self._freq_hz) else float(48 - att_step * 6)
 
+    # -- streaming -----------------------------------------------------------
     def reset_buffer(self) -> None:
-        self._resampler.reset()
+        """Forget samples captured before now (retune, new rate)."""
+        self._flush = True              # the callback resets the resampler, which it alone uses
+        self._rest = self._rest[:0]
+        while True:
+            try:
+                self._blocks.get_nowait()
+            except queue.Empty:
+                return
 
-    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
-                   buf_len: int = 262_144) -> None:
-        self._stop_evt.clear()
-        self._resampler.reset()
+    def _start_stream(self, deliver: Callable[[np.ndarray], None]) -> None:
+        need = int(np.ceil(AIRSPYHF_BLOCK * self._native_rate / self._out_rate))
+        parts: list[bytes] = []
+        have = 0
 
         def _cb(transfer_ptr):
+            nonlocal have
             if self._stop_evt.is_set():
                 return 1
             try:
+                if self._flush:
+                    self._flush = False
+                    parts.clear()
+                    have = 0
+                    self._resampler.reset()
                 t = transfer_ptr.contents
                 n = int(t.sample_count)
-                if n > 0 and t.samples:
-                    raw = ctypes.string_at(t.samples, n * 8)
+                if n <= 0 or not t.samples:
+                    return 0
+                self._last_samples = time.monotonic()
+                parts.append(ctypes.string_at(t.samples, n * 8))
+                have += n
+                if have >= need:
+                    raw = b"".join(parts)
+                    parts.clear()
+                    have = 0
                     iq = self._resampler.process(iq_from_f32(raw))
                     if len(iq):
-                        callback(iq)
-            except Exception:
+                        deliver(iq)
+            except Exception:           # never let an exception cross into C
                 pass
             return 0
 
-        self._cb_ref = AIRSPYHF_CB(_cb)
-        ret = int(self._lib.airspyhf_start(self._dev, self._cb_ref, None))
-        if ret != 0:
-            raise RtlSdrError(f"Airspy HF+ failed to start streaming (error {ret}).")
-        self._streaming = True
+        self._stop_evt.clear()
+        self.reset_buffer()
+        with self._lock:
+            self._cb_ref = AIRSPYHF_CB(_cb)     # keep alive while streaming
+            self._last_samples = time.monotonic()
+            ret = int(self._lib.airspyhf_start(self._dev, self._cb_ref, None))
+            if ret != 0:
+                raise RtlSdrError(f"Airspy HF+ failed to start streaming (error {ret}).")
+            self._streaming = True
+
+    def _stop_stream(self) -> None:
+        """Never call this from libairspyhf's callback: airspyhf_stop() waits for its threads."""
+        self._stop_evt.set()
+        with self._lock:
+            if self._streaming:
+                self._streaming = False
+                try:
+                    self._lib.airspyhf_stop(self._dev)
+                except Exception:
+                    pass
+
+    def _check_alive(self) -> None:
+        with self._lock:
+            if self._stop_evt.is_set():
+                return
+            if int(self._lib.airspyhf_is_streaming(self._dev)) <= 0:
+                raise RtlSdrError("Airspy HF+ stopped streaming (device disconnected or USB error).")
+            if time.monotonic() - self._last_samples > AIRSPYHF_STALL_S:
+                raise RtlSdrError("Airspy HF+ stopped sending samples. Unplug it and plug it in again.")
+
+    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
+                   buf_len: int = 262_144) -> None:
+        """Stream until cancel_async(), in blocks of about 34 ms; buf_* are not used."""
+        self._stop_stream()             # a read_iq() stream may still be running
+        self._start_stream(callback)
         try:
-            while not self._stop_evt.is_set():
-                if int(self._lib.airspyhf_is_streaming(self._dev)) <= 0:
-                    if not self._stop_evt.is_set():
-                        raise RtlSdrError("Airspy HF+ stopped streaming (device disconnected or USB error).")
-                    break
-                self._stop_evt.wait(0.05)
+            while not self._stop_evt.wait(self.SERVICE_INTERVAL_S):
+                self._check_alive()
         finally:
-            self._streaming = False
-            try:
-                self._lib.airspyhf_stop(self._dev)
-            except Exception:
-                pass
+            self._stop_stream()
 
     def cancel_async(self) -> None:
-        self._stop_evt.set()
-        if self._streaming and self._dev and self._dev.value:
+        self._stop_evt.set()            # only a request; the reading thread stops the radio
+
+    def _queue_block(self, iq: np.ndarray) -> None:
+        while True:
             try:
-                self._lib.airspyhf_stop(self._dev)
-            except Exception:
-                pass
+                self._blocks.put_nowait(iq)
+                return
+            except queue.Full:          # nobody is reading: keep the newest samples
+                try:
+                    self._blocks.get_nowait()
+                except queue.Empty:
+                    pass
 
     def read_iq(self, num_samples: int) -> np.ndarray:
-        chunks: list[np.ndarray] = []
-        got = 0
+        """Next num_samples of a continuous stream.
 
-        def _collect(iq: np.ndarray) -> None:
-            nonlocal got
-            chunks.append(iq)
-            got += len(iq)
-            if got >= num_samples:
-                self.cancel_async()
-
-        self.read_async(_collect)
-        if not chunks:
-            return np.empty(0, dtype=np.complex64)
-        return np.concatenate(chunks)[:num_samples]
+        The stream keeps running between calls (until close()): starting it takes almost
+        2 s on HF, far too long for every hop of a scan.
+        """
+        if not self._streaming or self._stop_evt.is_set():
+            self._stop_stream()
+            self._start_stream(self._queue_block)
+        chunks = [self._rest]
+        got = len(self._rest)
+        while got < num_samples and not self._stop_evt.is_set():
+            try:
+                iq = self._blocks.get(timeout=self.SERVICE_INTERVAL_S)
+                chunks.append(iq)
+                got += len(iq)
+            except queue.Empty:
+                self._check_alive()
+        out = np.concatenate(chunks)
+        self._rest = out[num_samples:]
+        return out[:num_samples]
 
     def close(self) -> None:
-        self.cancel_async()
-        if self._dev is not None and self._dev.value:
-            self._lib.airspyhf_close(self._dev)
-            self._dev = ctypes.c_void_p()
+        self._stop_stream()
+        with self._lock:
+            if self._dev is not None and self._dev.value:
+                self._lib.airspyhf_close(self._dev)
+                self._dev = ctypes.c_void_p()
+                self._library._in_use.discard(self._serial)
 
 
 # ---------------------------------------------------------------------------
@@ -1269,8 +1427,15 @@ class HackRfDevice:
 
 SDRPLAY_ENV_DLL = "ETHER_BROWSER_SDRPLAY_DLL"
 SDRPLAY_FREQ_RANGES = [(1_000, 2_000_000_000)]
-SDRPLAY_NATIVE_RATE = 2_000_000
-SDRPLAY_EVENT_DEVICE_REMOVED = 4
+SDRPLAY_MIN_FS = 2_000_000          # lowest ADC rate; slower outputs use the API's decimation
+SDRPLAY_READ_BLOCK = 16_384         # read_iq() block size in samples (about 8.5 ms)
+SDRPLAY_STALL_S = 3.0               # no samples for this long while streaming = failed
+
+# sdrplay_api_EventT
+SDRPLAY_EVENT_POWER_OVERLOAD = 1
+SDRPLAY_EVENT_DEVICE_REMOVED = 2
+SDRPLAY_EVENT_DEVICE_FAILURE = 4
+SDRPLAY_OVERLOAD_DETECTED = 0
 
 SDRPLAY_HW_NAMES = {
     1: "RSP1",
@@ -1288,7 +1453,91 @@ SDRPLAY_UPDATE_TUNER_GR = 0x00008000
 SDRPLAY_UPDATE_TUNER_FRF = 0x00020000
 SDRPLAY_UPDATE_TUNER_BW = 0x00040000
 SDRPLAY_UPDATE_TUNER_IF = 0x00080000
-SDRPLAY_UPDATE_CTRL_AGC = 0x00400000
+SDRPLAY_UPDATE_CTRL_DECIMATION = 0x00800000
+SDRPLAY_UPDATE_CTRL_AGC = 0x01000000
+SDRPLAY_UPDATE_CTRL_OVERLOAD_ACK = 0x04000000
+
+SDRPLAY_BANDWIDTHS_KHZ = (200, 300, 600, 1536, 5000, 6000, 7000, 8000)
+SDRPLAY_AGC_DISABLE = 0
+SDRPLAY_AGC_50HZ = 2
+SDRPLAY_AGC_SETPOINT_DBFS = -30
+
+# The hardware has no single "gain": it has an LNA attenuator (LNAstate, a per-model,
+# per-band table) plus 20-59 dB of IF gain reduction. The IF AGC only moves the latter.
+SDRPLAY_IF_GR_MIN = 20
+SDRPLAY_IF_GR_MAX = 59
+SDRPLAY_IF_GR_IDEAL = 40            # where the IF stage sits when the LNA can do the rest
+SDRPLAY_GAIN_MAX_DB = 48            # the UI's gain scale: 0 dB (least) to 48 dB (most)
+SDRPLAY_GR_AT_ZERO_GAIN = SDRPLAY_IF_GR_IDEAL + SDRPLAY_GAIN_MAX_DB
+
+# LNA gain reduction in dB by LNAstate: (upper frequency limit in MHz, table).
+# From section 5 of the SDRplay API Specification v3.15 (50 ohm antenna ports).
+_LNA_RSP1 = (
+    (420, (0, 24, 19, 43)),
+    (1000, (0, 7, 19, 26)),
+    (2000, (0, 5, 19, 24)),
+)
+_LNA_RSP1A = (
+    (60, (0, 6, 12, 18, 37, 42, 61)),
+    (420, (0, 6, 12, 18, 20, 26, 32, 38, 57, 62)),
+    (1000, (0, 7, 13, 19, 20, 27, 33, 39, 45, 64)),
+    (2000, (0, 6, 12, 20, 26, 32, 38, 43, 62)),
+)
+_LNA_RSP1B = ((50, _LNA_RSP1A[0][1]),) + _LNA_RSP1A[1:]
+_LNA_RSP2 = (
+    (420, (0, 10, 15, 21, 24, 34, 39, 45, 64)),
+    (1000, (0, 7, 10, 17, 22, 41)),
+    (2000, (0, 5, 21, 15, 15, 34)),
+)
+_LNA_RSPDX = (
+    (12, (0, 3, 6, 9, 12, 15) + tuple(range(24, 61, 3))),
+    (50, (0, 3, 6, 9, 12, 15, 18) + tuple(range(24, 61, 3))),
+    (60, (0, 3, 6, 9, 12, 20, 23, 26, 29, 32, 35, 38, 44) + tuple(range(47, 81, 3))),
+    (250, (0, 3, 6, 9, 12, 15) + tuple(range(24, 85, 3))),
+    (420, (0, 3, 6, 9, 12, 15, 18) + tuple(range(24, 85, 3))),
+    (1000, (0, 7, 10, 13, 16, 19, 22, 25) + tuple(range(31, 68, 3))),
+    (2000, (0, 5, 8, 11, 14, 17, 20) + tuple(range(32, 66, 3))),
+)
+SDRPLAY_LNA_GR = {
+    1: _LNA_RSP1, 255: _LNA_RSP1A, 6: _LNA_RSP1B, 2: _LNA_RSP2,
+    3: _LNA_RSP1A,                  # RSPduo 50 ohm ports: same table as the RSP1A
+    4: _LNA_RSPDX, 7: _LNA_RSPDX,
+}
+
+
+def sdrplay_lna_table(hw_ver: int, freq_hz: float) -> tuple[int, ...]:
+    """LNA gain reduction (dB) for each LNAstate the model allows at freq_hz."""
+    bands = SDRPLAY_LNA_GR.get(int(hw_ver))
+    if not bands:
+        return (0,)                 # unknown model: leave the LNA alone
+    for upper_mhz, table in bands:
+        if freq_hz < upper_mhz * 1e6:
+            return table
+    return bands[-1][1]
+
+
+def sdrplay_split_gain(gain_db: float, table: tuple[int, ...]) -> tuple[int, int]:
+    """Overall gain (0..48 dB) -> (LNAstate, IF gain reduction in dB).
+
+    Picks the LNA state that leaves the IF stage closest to SDRPLAY_IF_GR_IDEAL.
+    """
+    gain = max(0, min(SDRPLAY_GAIN_MAX_DB, int(round(float(gain_db)))))
+    total = SDRPLAY_GR_AT_ZERO_GAIN - gain
+    state = min(range(len(table)), key=lambda i: abs(total - table[i] - SDRPLAY_IF_GR_IDEAL))
+    return state, max(SDRPLAY_IF_GR_MIN, min(SDRPLAY_IF_GR_MAX, total - table[state]))
+
+
+def sdrplay_rate_plan(out_rate: int) -> tuple[int, int, int]:
+    """Output rate -> (ADC rate, decimation factor, IF bandwidth in kHz).
+
+    The API decimates by powers of two, so the output rate is exact and nothing has to
+    be resampled here (1.92 Msps = 3.84 Msps / 2).
+    """
+    factor = 1
+    while out_rate * factor < SDRPLAY_MIN_FS and factor < 32:
+        factor *= 2
+    fits = [b for b in SDRPLAY_BANDWIDTHS_KHZ if b * 1000 <= out_rate]
+    return out_rate * factor, factor, fits[-1] if fits else SDRPLAY_BANDWIDTHS_KHZ[0]
 
 
 class SdrPlayDeviceT(ctypes.Structure):
@@ -1418,10 +1667,12 @@ class SdrPlayDeviceParamsT(ctypes.Structure):
     ]
 
 
+# The sample pointers are c_void_p (plain ints in Python): this callback runs thousands of
+# times a second, and building POINTER objects for each call is measurably slower.
 SDRPLAY_STREAM_CB = ctypes.CFUNCTYPE(
     None,
-    ctypes.POINTER(ctypes.c_short),
-    ctypes.POINTER(ctypes.c_short),
+    ctypes.c_void_p,
+    ctypes.c_void_p,
     ctypes.c_void_p,
     ctypes.c_uint,
     ctypes.c_uint,
@@ -1491,6 +1742,9 @@ class SdrPlayLibrary:
 
     backend_id = "sdrplay"
     experimental = True
+    # Radios this process has open, by serial number. The API leaves a selected device out
+    # of GetDevices, so without this the RSP would look unplugged while it is playing.
+    _in_use: dict[bytes, SdrPlayDeviceT] = {}
 
     def __init__(self, cdll, path: Path | None = None,
                  skipped_paths: list[tuple[Path, str]] | None = None) -> None:
@@ -1547,9 +1801,9 @@ class SdrPlayLibrary:
             ret = int(self.lib.sdrplay_api_GetDevices(arr, ctypes.byref(count), 8))
         finally:
             self.lib.sdrplay_api_UnlockDeviceApi()
-        if ret != 0:
-            return []
-        return [arr[i] for i in range(min(int(count.value), 8))]
+        devs = [arr[i] for i in range(min(int(count.value), 8))] if ret == 0 else []
+        listed = {d.SerNo for d in devs}
+        return devs + [d for sn, d in list(self._in_use.items()) if sn not in listed]
 
     def device_count(self) -> int:
         return len(self._enumerate())
@@ -1568,6 +1822,8 @@ class SdrPlayLibrary:
         if index < 0 or index >= len(devs):
             raise RtlSdrError("No SDRplay RSP device found.")
         dev_struct = devs[index]
+        if dev_struct.SerNo in self._in_use:
+            raise RtlSdrError("The SDRplay RSP is already in use by Ether Browser.")
         self.lib.sdrplay_api_LockDeviceApi()
         try:
             ret = int(self.lib.sdrplay_api_SelectDevice(ctypes.byref(dev_struct)))
@@ -1576,10 +1832,19 @@ class SdrPlayLibrary:
         if ret != 0 or not dev_struct.dev:
             raise RtlSdrError(
                 f"Couldn't select SDRplay device (error {ret}). Close SDRconnect/SDRuno and retry.")
-        return SdrPlayDevice(self, dev_struct, index)
+        device = SdrPlayDevice(self, dev_struct, index)
+        self._in_use[dev_struct.SerNo] = dev_struct
+        return device
 
 
 class SdrPlayDevice:
+    """One RSP.
+
+    The API delivers about 0.5 ms of samples per callback. They are collected into blocks of
+    the size the caller asked for: running the DSP on every packet costs more than the packet
+    lasts, so samples were lost and the audio dropped out about once a second.
+    """
+
     experimental = True
     supports_async = True
     supports_bias_tee = False
@@ -1587,24 +1852,39 @@ class SdrPlayDevice:
     supports_auto_gain = True
     bias_tee_note = "SDRplay bias-tee control is model-specific and not enabled in Ether Browser yet."
 
+    SERVICE_INTERVAL_S = 0.05       # how often overloads and the LNA are looked after
+    LNA_INTERVAL_S = 0.3            # let the IF AGC settle between LNA steps
+    LNA_MORE_AT_GR = 55             # IF AGC nearly out of range: attenuate at the LNA
+    LNA_LESS_AT_GR = 28             # weak signals: give the LNA its gain back
+
     def __init__(self, library: SdrPlayLibrary, dev_struct: SdrPlayDeviceT, index: int) -> None:
         self._library = library
         self._lib = library.lib
         self._dev_struct = dev_struct
         self._dev = dev_struct.dev
         self.index = index
+        self._hw_ver = int(dev_struct.hwVer)
         self._freq_hz = 100_000_000
         self._out_rate = FS_IN
-        self._native_rate = SDRPLAY_NATIVE_RATE
-        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+        self._auto = True
+        self._gain_db = 24.0
+        self._lock = threading.RLock()      # parameter changes come from several threads
         self._stop_evt = threading.Event()
         self._removed_evt = threading.Event()
+        self._overload_evt = threading.Event()      # an overload message to acknowledge
+        self._overloaded = False                    # ... which said "detected"
+        self._flush = False
+        self._last_samples = 0.0
+        self._last_lna = 0.0
         self._initialized = False
+        self._blocks: queue.Queue = queue.Queue(maxsize=128)     # read_iq() only
+        self._rest = np.empty(0, dtype=np.complex64)
         self._params_ptr = ctypes.POINTER(SdrPlayDeviceParamsT)()
         ret = int(self._lib.sdrplay_api_GetDeviceParams(self._dev, ctypes.byref(self._params_ptr)))
-        if ret != 0 or not self._params_ptr:
+        if ret != 0 or not self._params_ptr or not self._params_ptr.contents.rxChannelA:
             self._lib.sdrplay_api_ReleaseDevice(ctypes.byref(self._dev_struct))
             raise RtlSdrError(f"Couldn't read SDRplay device parameters (error {ret}).")
+        self._chan = self._params_ptr.contents.rxChannelA.contents
 
     def _check(self, ret: int, what: str) -> None:
         if ret != 0:
@@ -1614,143 +1894,257 @@ class SdrPlayDevice:
         if self._initialized:
             self._check(int(self._lib.sdrplay_api_Update(self._dev, 1, reason, 0)), what)
 
+    # -- settings ------------------------------------------------------------
     def set_sample_rate(self, hz: int) -> None:
-        self._out_rate = int(hz)
-        self._native_rate = max(SDRPLAY_NATIVE_RATE, self._out_rate)
-        p = self._params_ptr.contents
-        if p.devParams:
-            p.devParams.contents.fsFreq.fsHz = float(self._native_rate)
-        if p.rxChannelA:
-            p.rxChannelA.contents.tunerParams.bwType = 1536
-            p.rxChannelA.contents.tunerParams.ifType = 0
-        self._update(SDRPLAY_UPDATE_DEV_FS | SDRPLAY_UPDATE_TUNER_BW | SDRPLAY_UPDATE_TUNER_IF,
-                     "set sample rate")
-        self._resampler = StreamingResampler(self._native_rate, self._out_rate)
+        fs, factor, bw_khz = sdrplay_rate_plan(int(hz))
+        with self._lock:
+            dev_params = self._params_ptr.contents.devParams
+            if dev_params:              # NULL for an RSPduo slave
+                dev_params.contents.fsFreq.fsHz = float(fs)
+            dec = self._chan.ctrlParams.decimation
+            dec.enable = 1 if factor > 1 else 0
+            dec.decimationFactor = factor
+            self._chan.tunerParams.bwType = bw_khz
+            self._chan.tunerParams.ifType = 0
+            self._update(SDRPLAY_UPDATE_DEV_FS | SDRPLAY_UPDATE_CTRL_DECIMATION
+                         | SDRPLAY_UPDATE_TUNER_BW | SDRPLAY_UPDATE_TUNER_IF, "set sample rate")
+            self._out_rate = int(hz)
+            self.reset_buffer()
 
     def sample_rate(self) -> int:
         return self._out_rate
 
     def set_center_freq(self, hz: int) -> None:
         _check_freq_ranges(int(hz), SDRPLAY_FREQ_RANGES, "SDRplay RSP")
-        p = self._params_ptr.contents
-        if p.rxChannelA:
-            p.rxChannelA.contents.tunerParams.rfFreq.rfHz = float(int(hz))
-        self._update(SDRPLAY_UPDATE_TUNER_FRF, "tune")
-        self._freq_hz = int(hz)
+        with self._lock:
+            old_table = self._lna_table()
+            self._freq_hz = int(hz)
+            self._chan.tunerParams.rfFreq.rfHz = float(int(hz))
+            reason = SDRPLAY_UPDATE_TUNER_FRF
+            if self._lna_table() != old_table:      # other band: LNAstate means something else
+                self._apply_gain_params()
+                reason |= SDRPLAY_UPDATE_TUNER_GR
+            self._update(reason, "tune")
+            self.reset_buffer()
 
     def center_freq(self) -> int:
         return self._freq_hz
 
     def set_freq_correction(self, ppm: int) -> None:
-        p = self._params_ptr.contents
-        if p.devParams:
-            p.devParams.contents.ppm = float(int(ppm))
-        self._update(SDRPLAY_UPDATE_DEV_PPM, "set ppm")
+        with self._lock:
+            dev_params = self._params_ptr.contents.devParams
+            if dev_params:
+                dev_params.contents.ppm = float(int(ppm))
+            self._update(SDRPLAY_UPDATE_DEV_PPM, "set ppm")
 
     def tuner_name(self) -> str:
-        model = SDRPLAY_HW_NAMES.get(int(self._dev_struct.hwVer), "RSP")
+        model = SDRPLAY_HW_NAMES.get(self._hw_ver, "RSP")
         return f"SDRplay {model}, API v{self._library.api_version:.2f} (experimental)"
 
+    # -- gain ----------------------------------------------------------------
+    def _lna_table(self) -> tuple[int, ...]:
+        return sdrplay_lna_table(self._hw_ver, self._freq_hz)
+
+    def _apply_gain_params(self) -> None:
+        """Write the current gain setting for the current band into the parameter block."""
+        # Auto starts in the middle; _service() then moves the LNA as the AGC needs it.
+        gain = SDRPLAY_GAIN_MAX_DB / 2 if self._auto else self._gain_db
+        state, gr = sdrplay_split_gain(gain, self._lna_table())
+        self._chan.tunerParams.gain.LNAstate = state
+        self._chan.tunerParams.gain.gRdB = gr
+        agc = self._chan.ctrlParams.agc
+        agc.enable = SDRPLAY_AGC_50HZ if self._auto else SDRPLAY_AGC_DISABLE
+        agc.setPoint_dBfs = SDRPLAY_AGC_SETPOINT_DBFS
+
     def tuner_gains_db(self) -> list[float]:
-        return [float(g) for g in range(0, 42, 3)]
+        return [float(g) for g in range(0, SDRPLAY_GAIN_MAX_DB + 1, 3)]
 
     def set_gain(self, auto: bool, gain_db: float = 24.0) -> float | None:
-        p = self._params_ptr.contents
-        if not p.rxChannelA:
-            return None
-        ch = p.rxChannelA.contents
-        if auto:
-            ch.ctrlParams.agc.enable = 1
-            self._update(SDRPLAY_UPDATE_CTRL_AGC, "auto gain")
-            return None
-        ch.ctrlParams.agc.enable = 0
-        clamped = max(0.0, min(39.0, float(gain_db)))
-        gr = max(20, min(59, int(round(59.0 - clamped))))
-        ch.tunerParams.gain.gRdB = gr
-        self._update(SDRPLAY_UPDATE_CTRL_AGC | SDRPLAY_UPDATE_TUNER_GR, "manual gain")
-        return float(59 - gr)
+        with self._lock:
+            self._auto = bool(auto)
+            if not auto:
+                self._gain_db = float(max(0, min(SDRPLAY_GAIN_MAX_DB, int(round(float(gain_db))))))
+            self._apply_gain_params()
+            self._update(SDRPLAY_UPDATE_CTRL_AGC | SDRPLAY_UPDATE_TUNER_GR,
+                         "auto gain" if auto else "manual gain")
+            return None if auto else self._gain_db
 
+    def _service(self) -> None:
+        """Housekeeping while streaming: acknowledge overloads, keep the IF AGC in range.
+
+        Never raises: a gain step the API turns down is simply tried again later.
+        """
+        now = time.monotonic()
+        with self._lock:
+            if not self._initialized:
+                return
+            if self._overload_evt.is_set():
+                self._overload_evt.clear()
+                self._lib.sdrplay_api_Update(self._dev, 1, SDRPLAY_UPDATE_CTRL_OVERLOAD_ACK, 0)
+            if not self._auto or now - self._last_lna < self.LNA_INTERVAL_S:
+                return
+            overload, self._overloaded = self._overloaded, False
+            gain = self._chan.tunerParams.gain      # the API keeps gRdB current under AGC
+            table = self._lna_table()
+            by_loss = sorted(range(len(table)), key=lambda i: table[i])     # RSP1/2: not in order
+            at = by_loss.index(gain.LNAstate) if gain.LNAstate in by_loss else 0
+            if overload or gain.gRdB >= self.LNA_MORE_AT_GR:
+                at += 1
+            elif gain.gRdB <= self.LNA_LESS_AT_GR:
+                at -= 1
+            else:
+                return
+            if 0 <= at < len(by_loss):
+                self._last_lna = now
+                gain.LNAstate = by_loss[at]
+                self._lib.sdrplay_api_Update(self._dev, 1, SDRPLAY_UPDATE_TUNER_GR, 0)
+
+    # -- streaming -----------------------------------------------------------
     def reset_buffer(self) -> None:
-        self._resampler.reset()
+        """Forget samples captured before now (retune, new rate)."""
+        self._flush = True              # the callback drops its partly filled block
+        self._rest = self._rest[:0]
+        while True:
+            try:
+                self._blocks.get_nowait()
+            except queue.Empty:
+                return
 
-    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
-                   buf_len: int = 262_144) -> None:
-        self._stop_evt.clear()
-        self._removed_evt.clear()
-        self._resampler.reset()
+    def _start_stream(self, deliver: Callable[[np.ndarray], None], block: int) -> None:
+        buf_i = np.empty(block, dtype=np.int16)
+        buf_q = np.empty(block, dtype=np.int16)
+        addr_i, addr_q = buf_i.ctypes.data, buf_q.ctypes.data
+        copy = ctypes.memmove
+        fill = 0
 
-        def _stream_a(xi, xq, _params, num_samples, _reset, _ctx):
-            if self._stop_evt.is_set() or num_samples <= 0:
+        def _stream_a(xi, xq, _params, num_samples, reset, _ctx):
+            nonlocal fill
+            if self._stop_evt.is_set():
                 return
             try:
-                n = int(num_samples)
-                i_arr = np.ctypeslib.as_array(xi, shape=(n,))
-                q_arr = np.ctypeslib.as_array(xq, shape=(n,))
-                iq = self._resampler.process(iq_from_i16_split(i_arr, q_arr))
-                if len(iq):
-                    callback(iq)
-            except Exception:
+                if reset or self._flush:
+                    self._flush = False
+                    fill = 0
+                self._last_samples = time.monotonic()
+                done = 0
+                while done < num_samples:
+                    n = min(num_samples - done, block - fill)
+                    copy(addr_i + 2 * fill, xi + 2 * done, 2 * n)
+                    copy(addr_q + 2 * fill, xq + 2 * done, 2 * n)
+                    done += n
+                    fill += n
+                    if fill == block:
+                        fill = 0
+                        deliver(iq_from_i16_split(buf_i, buf_q))
+            except Exception:           # never let an exception cross into C
                 pass
 
         def _stream_b(_xi, _xq, _params, _num_samples, _reset, _ctx):
             return
 
-        def _event(event_id, _tuner, _params, _ctx):
-            if int(event_id) == SDRPLAY_EVENT_DEVICE_REMOVED:
+        def _event(event_id, _tuner, params, _ctx):
+            if event_id == SDRPLAY_EVENT_POWER_OVERLOAD:
+                # params starts with sdrplay_api_PowerOverloadCbEventIdT (detected/corrected).
+                if params and ctypes.c_int.from_address(params).value == SDRPLAY_OVERLOAD_DETECTED:
+                    self._overloaded = True
+                self._overload_evt.set()        # _service() acknowledges both kinds
+            elif event_id in (SDRPLAY_EVENT_DEVICE_REMOVED, SDRPLAY_EVENT_DEVICE_FAILURE):
                 self._removed_evt.set()
                 self._stop_evt.set()
 
-        self._cb_struct = SdrPlayCallbackFnsT(
+        self._stop_evt.clear()
+        self._removed_evt.clear()
+        self._overload_evt.clear()
+        self._overloaded = False
+        self.reset_buffer()
+        self._cb_struct = SdrPlayCallbackFnsT(      # keep alive while streaming
             SDRPLAY_STREAM_CB(_stream_a),
             SDRPLAY_STREAM_CB(_stream_b),
             SDRPLAY_EVENT_CB(_event),
         )
-        ret = int(self._lib.sdrplay_api_Init(self._dev, ctypes.byref(self._cb_struct), None))
-        if ret != 0:
-            raise RtlSdrError(f"SDRplay failed to start streaming (error {ret}).")
-        self._initialized = True
+        with self._lock:
+            self._last_samples = self._last_lna = time.monotonic()
+            ret = int(self._lib.sdrplay_api_Init(self._dev, ctypes.byref(self._cb_struct), None))
+            if ret != 0:
+                raise RtlSdrError(f"SDRplay failed to start streaming (error {ret}).")
+            self._initialized = True
+
+    def _stop_stream(self) -> None:
+        self._stop_evt.set()
+        with self._lock:
+            if self._initialized:
+                self._initialized = False
+                try:
+                    self._lib.sdrplay_api_Uninit(self._dev)
+                except Exception:
+                    pass
+
+    def _check_alive(self) -> None:
+        if self._removed_evt.is_set():
+            raise RtlSdrError("SDRplay device was disconnected.")
+        if time.monotonic() - self._last_samples > SDRPLAY_STALL_S:
+            raise RtlSdrError("SDRplay stopped sending samples. Unplug the RSP and plug it in "
+                              "again, or restart the SDRplay API service.")
+
+    def read_async(self, callback: Callable[[np.ndarray], None], buf_num: int = 4,
+                   buf_len: int = 262_144) -> None:
+        """Stream until cancel_async(). buf_len is in bytes of 8-bit I/Q, as for the RTL-SDR."""
+        self._stop_stream()             # a read_iq() stream may still be running
+        self._start_stream(callback, max(1, int(buf_len) // 2))
         try:
-            while not self._stop_evt.is_set():
-                self._stop_evt.wait(0.05)
+            while not self._stop_evt.wait(self.SERVICE_INTERVAL_S):
+                self._check_alive()
+                self._service()
             if self._removed_evt.is_set():
-                raise RtlSdrError("SDRplay device was disconnected.")
+                self._check_alive()
         finally:
-            self._initialized = False
-            try:
-                self._lib.sdrplay_api_Uninit(self._dev)
-            except Exception:
-                pass
+            self._stop_stream()
 
     def cancel_async(self) -> None:
         self._stop_evt.set()
 
+    def _queue_block(self, iq: np.ndarray) -> None:
+        while True:
+            try:
+                self._blocks.put_nowait(iq)
+                return
+            except queue.Full:          # nobody is reading: keep the newest samples
+                try:
+                    self._blocks.get_nowait()
+                except queue.Empty:
+                    pass
+
     def read_iq(self, num_samples: int) -> np.ndarray:
-        chunks: list[np.ndarray] = []
-        got = 0
+        """Next num_samples of a continuous stream.
 
-        def _collect(iq: np.ndarray) -> None:
-            nonlocal got
-            chunks.append(iq)
-            got += len(iq)
-            if got >= num_samples:
-                self.cancel_async()
-
-        self.read_async(_collect)
-        if not chunks:
-            return np.empty(0, dtype=np.complex64)
-        return np.concatenate(chunks)[:num_samples]
+        The stream keeps running between calls (until close()), so consecutive reads join
+        up and a scan does not restart the radio for every hop.
+        """
+        if not self._initialized or self._stop_evt.is_set():
+            self._stop_stream()
+            self._start_stream(self._queue_block, SDRPLAY_READ_BLOCK)
+        chunks = [self._rest]
+        got = len(self._rest)
+        while got < num_samples and not self._stop_evt.is_set():
+            try:
+                iq = self._blocks.get(timeout=self.SERVICE_INTERVAL_S)
+                chunks.append(iq)
+                got += len(iq)
+            except queue.Empty:
+                self._check_alive()
+            self._service()
+        if self._removed_evt.is_set():
+            self._check_alive()
+        out = np.concatenate(chunks)
+        self._rest = out[num_samples:]
+        return out[:num_samples]
 
     def close(self) -> None:
-        self.cancel_async()
+        self._stop_stream()
         if self._dev:
-            try:
-                if self._initialized:
-                    self._lib.sdrplay_api_Uninit(self._dev)
-                    self._initialized = False
-            except Exception:
-                pass
             try:
                 self._lib.sdrplay_api_ReleaseDevice(ctypes.byref(self._dev_struct))
             except Exception:
                 pass
             self._dev = None
+            self._library._in_use.pop(self._dev_struct.SerNo, None)

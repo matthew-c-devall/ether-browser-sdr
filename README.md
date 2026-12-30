@@ -58,6 +58,35 @@ Type an `rf.` address into the address bar to tune:
 Anything that doesn't start with `rf.` is treated as a website
 (`example.com` becomes `https://example.com`) or, if it has spaces or no dot, as a search.
 
+## Unreleased
+
+* **SDRplay RSP1A works (tried on a real RSP1A, Windows 11, API v3.15):** audio no longer
+  cuts out about once a second, and the spectrum and SNR work. The SDRplay API hands over
+  samples in 0.5 ms packets; they are now collected into the 68 ms blocks the engine expects.
+* **Exact sample rate:** the RSP runs at 3.84 Msps and the SDRplay API decimates by 2 to
+  1.92 Msps, so nothing has to be resampled in Python.
+* **Gain controls the LNA too:** manual gain (0-48 dB) sets the LNA state and the IF gain
+  together, and Auto also steps the LNA, so strong local stations no longer overload the
+  tuner. AGC on/off and unplug detection now use the correct SDRplay API constants.
+* Other RSP models use the gain tables from the SDRplay API specification but have not been
+  tried on real hardware.
+* **Airspy R2 tried on a real R2 (Windows 11, airspy.dll 1.0.10 and 1.0.12):** Auto gain now
+  follows the signal instead of staying at one step, the manual gain slider covers all 22
+  steps, the overload meter and Optimize Gain see an overloaded Airspy, and the radio stays
+  listed while Ether Browser is using it.
+* **Better resampling for Airspy, Airspy HF+ and HackRF:** one sample was lost at every block
+  join, and strong stations near the edge of the captured band left ghosts elsewhere in it
+  (about -20 dB, now -75 dB). HackRF has not been tried on real hardware.
+* **Airspy HF+ tried on a real HF+ Discovery (Windows 11, airspyhf.dll 1.8.0):** FM is in
+  stereo (it was always mono, because samples came in 4.5 ms blocks), the SNR is right (it read
+  over 100 dB), and scans and Monitor allow for the 0.75 MHz the HF+ receives at a time.
+  FM stations are tuned nearer the middle of it, so strong ones no longer lose their upper edge.
+* **HF+ gain:** manual gain works on AM and shortwave. On FM the HF+ always sets its own gain,
+  so the gain slider and Optimize Gain are now turned off there and say why. On AM, Optimize
+  Gain waits for the radio to settle; before, it could pick the worst setting.
+* **Unplug errors name the right radio:** unplugging an Airspy, for example, no longer says
+  "RTL-SDR stopped streaming".
+
 ## v3.9.0
 
 * **SDR Setup device list:** each supported SDR shows its current status after its name.
