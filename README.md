@@ -70,6 +70,13 @@ Anything that doesn't start with `rf.` is treated as a website
   tuner. AGC on/off and unplug detection now use the correct SDRplay API constants.
 * Other RSP models use the gain tables from the SDRplay API specification but have not been
   tried on real hardware.
+* **Airspy R2 tried on a real R2 (Windows 11, airspy.dll 1.0.10 and 1.0.12):** Auto gain now
+  follows the signal instead of staying at one step, the manual gain slider covers all 22
+  steps, the overload meter and Optimize Gain see an overloaded Airspy, and the radio stays
+  listed while Ether Browser is using it.
+* **Better resampling for Airspy, Airspy HF+ and HackRF:** one sample was lost at every block
+  join, and strong stations near the edge of the captured band left ghosts elsewhere in it
+  (about -20 dB, now -75 dB). HF+ and HackRF have not been tried on real hardware.
 
 ## v3.9.0
 
