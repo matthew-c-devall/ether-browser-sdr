@@ -86,6 +86,14 @@ Anything that doesn't start with `rf.` is treated as a website
   Gain waits for the radio to settle; before, it could pick the worst setting.
 * **Unplug errors name the right radio:** unplugging an Airspy, for example, no longer says
   "RTL-SDR stopped streaming".
+* **RTL-SDR Auto gain no longer overloads on FM (tried on a real RTL-SDR Blog V3 and V4):** the
+  dongle's own Auto turned the gain up until strong stations overloaded it, which cost up to
+  18 dB of SNR and often stereo. Ether Browser now sets the gain itself on FM, also in scans.
+  On a V4 it does so on AM too: with a 570-foot loop, 910 kHz went from 18 to 36 dB SNR.
+* **RTL-SDR Blog V3:** a manual gain is no longer lost in scans and Monitor. On AM the RF gain
+  controls are turned off, because they do nothing with direct sampling. The V3 tried here did
+  not receive AM stations; a V4 on the same PC did.
+* **RF Gain in the Scan view works:** every setting except 0 dB was treated as Auto, on all SDRs.
 
 ## v3.9.0
 
