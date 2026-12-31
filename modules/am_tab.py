@@ -209,6 +209,7 @@ class AmRadioTab(RadioTabWidget):
         self.replay = ReplayBuffer()
         self._gain_auto = True
         self._gain_db = 20.0
+        self._gain_note = ""            # why RF gain does nothing on this SDR ("" = it works)
         self._sweeping = False
         # v3.8.2: recording (audio WAV + raw IQ), same recorders as the FM tab.
         self._wav_rec: WavRecorder | None = None
@@ -655,7 +656,18 @@ class AmRadioTab(RadioTabWidget):
         self._push_settings()
         if _gains:
             self._fill_gains(_gains)
+        caps = getattr(self._worker, "caps", None)
+        self._show_gain_note(caps.get("gain_note") or "" if isinstance(caps, dict) else "")
         self.status_label.setText(f"Listening ({desc})")
+
+    def _show_gain_note(self, note: str) -> None:
+        self._gain_note = note
+        if self._sweeping:
+            return
+        self.gain_control.setEnabled(not note)
+        self.gain_control.setToolTip(note)
+        self.optimize_button.setEnabled(not note)
+        self.optimize_button.setToolTip(note or "Sweep the RF gain and keep the best SNR")
 
     # ------------------------------------------------------------ tuning
     def current_khz(self) -> int:
@@ -1117,6 +1129,9 @@ class AmRadioTab(RadioTabWidget):
         if w is None:
             self.status_label.setText("Press Start first.")
             return "Press Start first."
+        if self._gain_note:
+            self.status_label.setText(self._gain_note)
+            return self._gain_note
         if self._sweeping:
             return ""
         self._sweeping = True

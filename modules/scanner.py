@@ -295,6 +295,12 @@ def merge_channels(per_hop: list[list[dict]], band: Band, floors: list[float],
 # ---------------------------------------------------------------------------
 # Sources
 # ---------------------------------------------------------------------------
+def gain_args(gain) -> tuple[bool, float]:
+    """(auto, dB) from a scan's gain: ("auto", 0), (True / False, dB) or (dB, dB) from the menu."""
+    auto, db = gain
+    return auto is True or auto == "auto", float(db)
+
+
 class SimScanSource:
     """Simulated RF: spectrum frames from SimulatedFmSource, RDS from the sim table."""
 
@@ -306,8 +312,7 @@ class SimScanSource:
         self.center = 0.0
 
     def open(self, gain=("auto", 0.0)) -> None:
-        auto, db = gain
-        self.src.set_gain(bool(auto), float(db))
+        self.src.set_gain(*gain_args(gain))
 
     def tune(self, center_mhz: float) -> None:
         self.center = center_mhz
@@ -340,8 +345,7 @@ class RtlScanSource:
         self.dev.set_sample_rate(SCAN_FS)
         self.usable_hz = getattr(self.dev, "usable_hz", None)
         self.fm_offset_hz = getattr(self.dev, "fm_offset_hz", None)
-        auto, db = gain
-        self.dev.set_gain(bool(auto), float(db))
+        self.dev.set_gain(*gain_args(gain))
 
     def tune(self, center_mhz: float) -> None:
         self.dev.set_center_freq(int(round(center_mhz * 1e6)))
@@ -350,6 +354,9 @@ class RtlScanSource:
         except Exception:
             pass
         self.dev.read_iq(SETTLE_SAMPLES)       # discard settling samples
+        fit = getattr(self.dev, "fit_gain", None)
+        if fit is not None:
+            fit()                              # Auto on an SDR whose own AGC overloads
 
     def read_iq(self, n: int) -> np.ndarray:
         return self.dev.read_iq(n)
@@ -503,7 +510,8 @@ def make_record(result: dict, mode: str, source: str, gain, threshold_db: float,
     if gain == "auto" or gain is None:
         gain_val = "auto"
     elif isinstance(gain, (tuple, list)):
-        gain_val = "auto" if gain[0] in (True, "auto") else float(gain[1])
+        auto, db = gain_args(gain)
+        gain_val = "auto" if auto else db
     else:
         gain_val = float(gain)
     return {

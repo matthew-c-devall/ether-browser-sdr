@@ -22,6 +22,7 @@ import ctypes
 import ctypes.util
 import os
 import sys
+import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -202,6 +203,10 @@ _OPTIONAL_SIGNATURES = {
     "rtlsdr_cancel_async": ([ctypes.c_void_p], ctypes.c_int),
 }
 
+# 0 = the tuner is in use, 1 / 2 = HF goes straight to the ADC. The RTL-SDR Blog release
+# switches a V3 to 2 by itself below 24 MHz (and when it is opened).
+_DIRECT_SAMPLING_SIGNATURE = ([ctypes.c_void_p], ctypes.c_int)
+
 # void (*rtlsdr_read_async_cb_t)(unsigned char *buf, uint32_t len, void *ctx)
 READ_ASYNC_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p)
 
@@ -262,6 +267,10 @@ class RtlSdrLibrary:
         self.has_bias_tee = bias is not None
         if bias is not None:
             bias.argtypes, bias.restype = _BIAS_TEE_SIGNATURE
+        direct = getattr(cdll, "rtlsdr_get_direct_sampling", None)
+        self.has_direct_sampling = direct is not None
+        if direct is not None:
+            direct.argtypes, direct.restype = _DIRECT_SAMPLING_SIGNATURE
         if missing:
             where = path.name if path else "the RTL-SDR library"
             raise RtlSdrError(f"{where} is missing {', '.join(missing)}. "
@@ -338,7 +347,56 @@ class RtlSdrLibrary:
         return RtlSdrDevice(self, handle, index)
 
 
+def u8_peak(raw) -> tuple[float, float]:
+    """(level that 99.9% of the 8-bit samples stay within, share at the limits), both 0..1."""
+    hist = np.bincount(np.frombuffer(raw, dtype=np.uint8), minlength=256)
+    total = int(hist.sum())
+    if total == 0:
+        return 0.0, 0.0
+    by_level = np.cumsum(hist[128:] + hist[127::-1])     # 0.5, 1.5 ... 127.5 from the center
+    level = int(np.searchsorted(by_level, 0.999 * total))
+    return (min(level, 127) + 0.5) / 127.5, float(hist[0] + hist[255]) / total
+
+
+_CONTRAST_FFT = 1024
+_CONTRAST_WINDOW = np.hanning(_CONTRAST_FFT).astype(np.float32)
+
+
+def band_contrast_db(iq: np.ndarray) -> float:
+    """Strongest station in the captured band vs its noise floor.
+
+    When the tuner overloads the floor rises faster than the stations, so this drops even
+    if nothing clips. It follows the SNR closely and repeats to about 0.3 dB.
+    """
+    n = len(iq) // _CONTRAST_FFT
+    if n == 0:
+        return 0.0
+    x = iq[: n * _CONTRAST_FFT].reshape(n, _CONTRAST_FFT)[::2] * _CONTRAST_WINDOW
+    psd = np.fft.fftshift(np.mean(np.abs(np.fft.fft(x, axis=1)) ** 2, axis=0))
+    middle = _CONTRAST_FFT // 2                         # leave out the band edges and DC
+    psd = np.concatenate((psd[60:middle - 3], psd[middle + 4:-60])) + 1e-12
+    station = np.convolve(psd, np.ones(80) / 80, "valid").max()     # 150 kHz wide
+    return float(10 * np.log10(station / np.percentile(psd, 10)))
+
+
 class RtlSdrDevice:
+    # Auto gain while streaming. The tuner's own AGC only looks at its own output and drives
+    # the 8-bit ADC into clipping near strong stations, so the gain is set here instead.
+    AUTO_MIN_HZ = 28_800_000        # below this only a V4 (R828D) gets here, with its upconverter
+    AUTO_START_DB = 29.7
+    AUTO_HF_START_DB = 14.4         # a big AM antenna can need almost no gain
+    R828D = 6
+    AUTO_MAX_DB = 36.4              # above this the tuner itself overloads (measured on a V4)
+    AUTO_LESS_ABOVE = 0.92          # 99.9% peak: close to clipping
+    AUTO_MORE_BELOW = 0.45          # one gain step is at most about x1.9
+    # The V3 has no filters before the tuner, so in a strong signal area it overloads long
+    # before the ADC does. There, gain is only added when the reception gets better.
+    R820T = 5
+    R820T_START_DB = 19.7
+    R820T_BETTER_DB = 0.7
+    R820T_SCAN_BETTER_DB = 1.5      # a scan keeps the gain of its first hop: be surer
+    DIRECT_MAX_HZ = 24_000_000
+
     def __init__(self, library: RtlSdrLibrary, handle: ctypes.c_void_p, index: int) -> None:
         self._library = library
         self._lib = library.lib
@@ -346,6 +404,22 @@ class RtlSdrDevice:
         self.index = index
         self._buf: ctypes.Array | None = None
         self._gains: list[int] | None = None
+        self._lock = threading.RLock()      # tuner commands come from two threads
+        self._freq_hz = 0
+        self._auto = False
+        self._streaming = False
+        self._auto_gain: int | None = None  # tenths of a dB while the gain is set here
+        self._hold = 0                      # USB buffers to skip: captured before the change
+        self._hold_buffers = 5
+        self._sample: bytes | None = None   # the buffer to measure next
+        self._sample_ready = threading.Event()
+        self._tuner: int | None = None
+        self._tried: set[int] = set()       # directions (+1 / -1) that did not help here
+        self._trial: tuple | None = None    # (gain, contrast, direction) before the last try
+        self._gain_set = False
+        self._manual_gain = 0
+        self._scan_gain: int | None = None  # what fit_gain() found at the first hop
+        self._gain_direct = False           # direct sampling was on when the gain was set
 
     def _check(self, ret: int, what: str) -> None:
         if ret < 0:
@@ -358,14 +432,25 @@ class RtlSdrDevice:
         return int(self._lib.rtlsdr_get_sample_rate(self._dev))
 
     def set_center_freq(self, hz: int) -> None:
-        self._check(self._lib.rtlsdr_set_center_freq(self._dev, int(hz)), "tune")
+        with self._lock:
+            was_hf = self._freq_hz < self.AUTO_MIN_HZ
+            self._check(self._lib.rtlsdr_set_center_freq(self._dev, int(hz)), "tune")
+            self._freq_hz = int(hz)
+            if self._gain_set and self._direct_sampling() != self._gain_direct:
+                self._apply_gain()          # the driver resets the tuner when it switches
+            elif self._streaming and self._auto and (
+                    self._auto_gain is None or was_hf != (self._freq_hz < self.AUTO_MIN_HZ)):
+                self._start_auto()
+            self._tried, self._trial = set(), None
+            self._skip_buffers()
 
     def center_freq(self) -> int:
         return int(self._lib.rtlsdr_get_center_freq(self._dev))
 
     def set_freq_correction(self, ppm: int) -> None:
         """Crystal error correction in ppm. librtlsdr returns -2 when the value is unchanged."""
-        ret = self._lib.rtlsdr_set_freq_correction(self._dev, int(ppm))
+        with self._lock:
+            ret = self._lib.rtlsdr_set_freq_correction(self._dev, int(ppm))
         if ret not in (0, -2) and ret is not None and ret < 0:
             raise RtlSdrError(f"Couldn't set the ppm correction (error {ret}).")
 
@@ -377,11 +462,14 @@ class RtlSdrDevice:
         """5 V on the antenna connector (RTL-SDR Blog dongles). Only for powered LNAs/antennas."""
         if not self.supports_bias_tee:
             raise RtlSdrError("This rtlsdr.dll has no bias-tee support (rtlsdr_set_bias_tee).")
-        self._check(self._lib.rtlsdr_set_bias_tee(self._dev, 1 if on else 0), "bias tee")
+        with self._lock:
+            self._check(self._lib.rtlsdr_set_bias_tee(self._dev, 1 if on else 0), "bias tee")
         self._bias_on = bool(on)
 
     def tuner_type(self) -> int:
-        return int(self._lib.rtlsdr_get_tuner_type(self._dev))
+        if self._tuner is None:
+            self._tuner = int(self._lib.rtlsdr_get_tuner_type(self._dev))
+        return self._tuner
 
     def tuner_name(self) -> str:
         return TUNER_NAMES.get(self.tuner_type(), "unknown tuner")
@@ -402,15 +490,155 @@ class RtlSdrDevice:
         return [g / 10 for g in self.tuner_gains()]
 
     def set_gain(self, auto: bool, gain_db: float = 0.0) -> float | None:
-        """Auto (tuner AGC) or the nearest manual gain. Returns the gain in dB."""
-        self._lib.rtlsdr_set_agc_mode(self._dev, 0)  # RTL2832 digital AGC off
-        if auto:
-            self._check(self._lib.rtlsdr_set_tuner_gain_mode(self._dev, 0), "auto gain")
-            return None
+        """Auto or the nearest manual gain. Returns the manual gain in dB.
+
+        Auto is set by _service_gain() while streaming and by fit_gain() for one-off reads
+        (scans). Where _sets_own_gain() is False it is the tuner's AGC.
+        """
+        with self._lock:
+            self._auto = bool(auto)
+            if not auto:
+                self._manual_gain = nearest_gain(self.tuner_gains(), gain_db)
+            self._apply_gain()
+            self._gain_set = True
+            return None if auto else self._manual_gain / 10
+
+    def _direct_sampling(self) -> bool:
+        return (self._library.has_direct_sampling
+                and int(self._lib.rtlsdr_get_direct_sampling(self._dev)) > 0)
+
+    def _apply_gain(self) -> None:
+        self._auto_gain = self._scan_gain = None
+        self._gain_direct = self._direct_sampling()
+        # The RTL2832's digital AGC is off, except with direct sampling: AM then arrives at
+        # about one ADC step, and this is the only gain there is.
+        self._lib.rtlsdr_set_agc_mode(self._dev, 1 if self._gain_direct else 0)
+        if self._auto:
+            self._start_auto()
+            return
         self._check(self._lib.rtlsdr_set_tuner_gain_mode(self._dev, 1), "manual gain")
-        gain = nearest_gain(self.tuner_gains(), gain_db)
+        self._check(self._lib.rtlsdr_set_tuner_gain(self._dev, self._manual_gain), "set gain")
+
+    def gain_note_at(self, hz: int) -> str:
+        """Why RF gain does nothing at this frequency ("" where it works)."""
+        if (int(hz) < self.DIRECT_MAX_HZ and self._library.has_direct_sampling
+                and self.tuner_type() == self.R820T):
+            return ("On AM this dongle bypasses its tuner (direct sampling), so RF gain does "
+                    "nothing here. The level is set automatically.")
+        return ""
+
+    # -- automatic gain -------------------------------------------------------
+    def _skip_buffers(self) -> None:
+        self._hold = self._hold_buffers
+        self._sample = None
+
+    def _sets_own_gain(self) -> bool:
+        return bool(self.tuner_gains()) and (
+            self._freq_hz >= self.AUTO_MIN_HZ or self.tuner_type() == self.R828D)
+
+    def _start_auto(self) -> None:
+        if self._streaming and self._sets_own_gain():
+            self._check(self._lib.rtlsdr_set_tuner_gain_mode(self._dev, 1), "auto gain")
+            self._tried, self._trial = set(), None
+            self._set_auto_gain(self._start_gain())
+        else:
+            self._auto_gain = None
+            self._check(self._lib.rtlsdr_set_tuner_gain_mode(self._dev, 0), "auto gain")
+
+    def _set_auto_gain(self, gain: int) -> None:
         self._check(self._lib.rtlsdr_set_tuner_gain(self._dev, gain), "set gain")
-        return gain / 10
+        self._auto_gain = gain
+        self._skip_buffers()
+
+    def _service_gain(self) -> None:
+        """Measure one buffer: as much gain as fits without overload. Never raises."""
+        with self._lock:
+            raw, self._sample = self._sample, None
+            if raw is not None and self._auto_gain is not None and self._streaming:
+                self._adjust_gain(raw)
+
+    def fit_gain(self) -> None:
+        """Auto gain for one-off reads (scans): fit it to the frequency just tuned."""
+        with self._lock:
+            if not self._auto or self._streaming or not self._sets_own_gain():
+                return
+            r820t = self.tuner_type() == self.R820T
+            if self._auto_gain is None:
+                self._check(self._lib.rtlsdr_set_tuner_gain_mode(self._dev, 1), "auto gain")
+                self._set_auto_gain(self._start_gain())
+            elif r820t and self._scan_gain is not None:
+                self._tried = {1, -1}           # tried at the first hop; only avoid clipping here
+                self._move_auto_gain(self._scan_gain)
+            for _ in range(8):
+                gain = self._auto_gain
+                self.reset_buffer()
+                self.read_bytes(32_768)         # captured while the gain changed
+                self._adjust_gain(self.read_bytes(131_072))
+                if self._auto_gain == gain:
+                    break
+            if self._scan_gain is None:
+                self._scan_gain = self._auto_gain
+
+    def _start_gain(self) -> int:
+        start = (self.AUTO_HF_START_DB if self._freq_hz < self.AUTO_MIN_HZ
+                 else self.R820T_START_DB if self.tuner_type() == self.R820T else self.AUTO_START_DB)
+        return nearest_gain(self.tuner_gains(), start)
+
+    def _adjust_gain(self, raw: bytes) -> None:
+        peak, clipped = u8_peak(raw)
+        steps = 0
+        if peak > self.AUTO_LESS_ABOVE:
+            steps = -3 if clipped > 0.1 else -2 if clipped > 0.03 else -1
+            self._trial = None
+            self._tried.add(1)                  # it clips: no use trying more
+        elif self.tuner_type() == self.R820T:
+            self._try_gain(iq_from_u8(raw), peak)
+            return
+        elif peak < self.AUTO_MORE_BELOW:
+            steps = 3 if peak < 0.15 else 1
+        self._move_auto_gain(self._gain_steps_away(steps))
+
+    def _gain_steps_away(self, steps: int) -> int:
+        gains = sorted(self.tuner_gains())
+        usable = [g for g in gains if g <= self.AUTO_MAX_DB * 10] or gains[:1]
+        now = min(range(len(usable)), key=lambda i: abs(usable[i] - self._auto_gain))
+        return usable[max(0, min(len(usable) - 1, now + steps))]
+
+    def _move_auto_gain(self, gain: int) -> None:
+        try:
+            if gain != self._auto_gain:
+                self._set_auto_gain(gain)
+        except RtlSdrError:
+            pass                        # tried again with the next buffer
+
+    def _try_gain(self, iq: np.ndarray, peak: float) -> None:
+        """Try more gain, then less; keep a step only if the reception gets better."""
+        if self._trial is None and {1, -1} <= self._tried:
+            return                      # settled until the next retune
+        contrast = band_contrast_db(iq)
+        if self._trial is not None:
+            (gain, before, direction), self._trial = self._trial, None
+            if contrast < before + (self.R820T_BETTER_DB if self._streaming
+                                    else self.R820T_SCAN_BETTER_DB):
+                self._tried.add(direction)
+                self._move_auto_gain(gain)
+                return
+            self._tried.add(-direction)         # that's where we came from
+        direction = 1 if peak < self.AUTO_MORE_BELOW and 1 not in self._tried else -1
+        if direction in self._tried:
+            return
+        gain = self._gain_steps_away(2 * direction)
+        if gain == self._auto_gain:
+            self._tried.add(direction)
+            return
+        self._trial = (self._auto_gain, contrast, direction)
+        self._move_auto_gain(gain)
+
+    def _gain_loop(self) -> None:
+        while self._streaming:
+            if self._sample_ready.wait(0.25):
+                self._sample_ready.clear()
+                self._service_gain()
 
     def reset_buffer(self) -> None:
         self._lib.rtlsdr_reset_buffer(self._dev)
@@ -451,12 +679,32 @@ class RtlSdrDevice:
 
         def _on_buffer(buf, length, _ctx):
             try:
-                callback(ctypes.string_at(buf, length))
+                data = ctypes.string_at(buf, length)
+                if self._auto_gain is not None:
+                    if self._hold > 0:
+                        self._hold -= 1
+                    elif self._sample is None:
+                        self._sample = data
+                        self._sample_ready.set()
+                callback(data)
             except Exception:  # never let an exception cross into C
                 pass
 
         self._async_cb = READ_ASYNC_CALLBACK(_on_buffer)  # keep alive while streaming
-        ret = self._lib.rtlsdr_read_async(self._dev, self._async_cb, None, int(buf_num), buf_len)
+        # The gain has its own thread: librtlsdr can't take tuner commands inside its callback.
+        gain_thread = threading.Thread(target=self._gain_loop, name="rtlsdr-gain", daemon=True)
+        with self._lock:
+            self._streaming = True
+            self._hold_buffers = int(buf_num) + 1
+            if self._auto:
+                self._start_auto()
+        gain_thread.start()
+        try:
+            ret = self._lib.rtlsdr_read_async(self._dev, self._async_cb, None, int(buf_num), buf_len)
+        finally:
+            self._streaming = False
+            self._sample_ready.set()
+            gain_thread.join(2.0)
         if ret < 0:
             raise RtlSdrError(f"RTL-SDR streaming failed (error {ret}).")
 
