@@ -1343,6 +1343,284 @@ class DeviceChoiceAndUiTests(unittest.TestCase):
 
 
 
+class RtlSdrAutoGainTests(unittest.TestCase):
+    """Auto gain is set from the samples; only HF on other tuners than the V4's keeps the tuner's AGC."""
+
+    class Radio:
+        """Peak level follows the gain (tenths of a dB): the ADC is full at full_at."""
+
+        def __init__(self, full_at):
+            self.full_at = full_at
+            self.gain = 0
+            self.rng = np.random.default_rng(1)
+
+        def block_u8(self, n):
+            level = 127.5 * 10 ** ((self.gain - self.full_at) / 200)
+            wave = 127.5 + level * np.sin(self.rng.uniform(0, 2 * np.pi, 2 * n))
+            return np.clip(np.round(wave), 0, 255).astype(np.uint8).tobytes()
+
+    class V3Radio:
+        """A V3: past overload_at (tenths of a dB) the noise rises 3 dB per dB of gain."""
+
+        def __init__(self, overload_at):
+            self.overload_at = overload_at
+            self.gain = 0
+            self.rng = np.random.default_rng(1)
+
+        def block_u8(self, n):
+            g = 10 ** (self.gain / 200)
+            over = 10 ** (max(0, self.gain - self.overload_at) / 100)
+            t = np.arange(n)
+            noise = self.rng.normal(size=(2, n))
+            iq = 1.5 * g * np.exp(2j * np.pi * 0.13 * t) + (0.6 + 0.02 * g * over) * (
+                noise[0] + 1j * noise[1])
+            out = np.empty(2 * n)
+            out[0::2], out[1::2] = iq.real, iq.imag
+            return np.clip(np.round(127.5 + out), 0, 255).astype(np.uint8).tobytes()
+
+    def _open(self, full_at=300, hz=97_100_000, radio=None, tuner=6, **kw):
+        from tests.fakes import FakeCDLL, _Fn
+        radio = radio or self.Radio(full_at)
+        cdll = FakeCDLL(signal=radio, **kw)
+        cdll.rtlsdr_get_tuner_type.impl = lambda _dev: tuner
+        if tuner == 5:                          # the Blog driver on a V3, also right after opening
+            cdll.direct = 2
+
+            def tune(_dev, hz_):
+                cdll._log("freq", hz_)
+                direct = 2 if hz_ < 24_000_000 else 0
+                if direct != cdll.direct:       # the tuner is reset: its AGC is on again
+                    cdll.direct = direct
+                    cdll._log("gain_mode", "reset")
+                return 0
+            cdll.rtlsdr_set_center_freq.impl = tune
+            cdll.rtlsdr_get_direct_sampling = _Fn(lambda _dev: cdll.direct)
+
+        def set_gain(_dev, gain):
+            cdll._log("gain", gain)
+            radio.gain = gain
+            return 0
+        cdll.rtlsdr_set_tuner_gain.impl = set_gain
+        dev = rs.RtlSdrLibrary(cdll).open(0)
+        dev.set_center_freq(hz)
+        dev.set_gain(True)
+        self.addCleanup(self._stop, dev)
+        return dev, cdll, radio
+
+    def _stop(self, dev):
+        dev.cancel_async()
+        if getattr(self, "thread", None) is not None:
+            self.thread.join(5)
+            self.assertFalse(self.thread.is_alive())
+        dev.close()
+
+    def _stream(self, dev):
+        self.thread = threading.Thread(target=dev.read_async, args=(lambda _raw: None, 4, 16_384))
+        self.thread.start()
+
+    def _settled(self, dev, quiet_s=0.4, limit_s=8.0):
+        """Wait until the gain has stopped changing."""
+        end = time.monotonic() + limit_s
+        last, since = None, time.monotonic()
+        while time.monotonic() < end:
+            if dev._auto_gain != last:
+                last, since = dev._auto_gain, time.monotonic()
+            if last is not None and time.monotonic() - since > quiet_s:
+                return last
+            time.sleep(0.01)
+        self.fail("the gain never settled")
+
+    def test_peak_measurement(self):
+        self.assertEqual(rs.u8_peak(b""), (0.0, 0.0))
+        peak, clipped = rs.u8_peak(bytes([127, 128]) * 500)
+        self.assertLess(peak, 0.01)
+        self.assertEqual(clipped, 0.0)
+        peak, clipped = rs.u8_peak(bytes([0, 255]) * 500)
+        self.assertEqual((peak, clipped), (1.0, 1.0))
+        self.assertAlmostEqual(rs.u8_peak(bytes([64, 191]) * 500)[0], 0.5, delta=0.01)
+        self.assertLess(rs.u8_peak(bytes([0]) + bytes([128]) * 9999)[0], 0.01, "one stray sample")
+
+    def test_strong_signal_turns_the_gain_down_until_it_fits(self):
+        dev, _cdll, radio = self._open(full_at=200)
+        self._stream(dev)
+        gain = self._settled(dev)
+        self.assertLess(gain, 200)
+        peak, clipped = rs.u8_peak(radio.block_u8(16_384))
+        self.assertLess(clipped, 0.001)
+        self.assertGreater(peak, 0.4)
+
+    def test_weak_signal_stops_before_the_tuner_overloads(self):
+        dev, _cdll, _radio = self._open(full_at=900)
+        self._stream(dev)
+        self.assertEqual(self._settled(dev), 364)
+
+    def test_follows_a_stronger_station(self):
+        dev, _cdll, radio = self._open(full_at=900)
+        self._stream(dev)
+        self._settled(dev)
+        radio.full_at = 200
+        dev.set_center_freq(101_700_000)
+        end = time.monotonic() + 5
+        while dev._auto_gain >= 200 and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertLess(dev._auto_gain, 200)
+
+    def test_buffers_from_before_a_change_are_not_measured(self):
+        dev, _cdll, _radio = self._open(full_at=200)
+        self._stream(dev)
+        self._settled(dev)
+        dev._set_auto_gain(297)
+        self.assertGreaterEqual(dev._hold, 1)
+        self.assertEqual(dev._hold_buffers, 5)     # 4 in flight + the one being filled
+
+    def test_v4_auto_gain_on_am_fits_a_big_antenna(self):
+        dev, cdll, radio = self._open(full_at=60, hz=1_000_000)
+        self._stream(dev)
+        self.assertLess(self._settled(dev), 60)
+        self.assertLess(rs.u8_peak(radio.block_u8(16_384))[1], 0.001)
+        settled = dev._auto_gain
+        dev.set_center_freq(1_250_000)              # same band: start from what fits
+        self.assertEqual(dev._auto_gain, settled)
+        cdll.calls.clear()
+        dev.set_center_freq(97_100_000)             # AM to FM and back on one stream (Monitor)
+        self.assertEqual([c for c in cdll.calls if c[0] == "gain"][0], ("gain", 297))
+        cdll.calls.clear()
+        dev.set_center_freq(1_000_000)
+        self.assertEqual([c for c in cdll.calls if c[0] == "gain"][0], ("gain", 144))
+
+    def test_v4_auto_gain_on_am_goes_up_for_a_small_antenna(self):
+        dev, _cdll, _radio = self._open(full_at=900, hz=1_000_000)
+        self._stream(dev)
+        self.assertEqual(self._settled(dev), 364)
+
+    def test_v4_am_scan_fits_auto_gain(self):
+        dev, _cdll, _radio = self._open(full_at=100, hz=1_000_000)
+        dev.fit_gain()
+        self.assertLess(dev._auto_gain, 100)
+
+    def test_other_tuners_keep_their_agc_on_hf(self):
+        dev, cdll, _radio = self._open(hz=1_000_000, tuner=3)
+        self._stream(dev)
+        time.sleep(0.2)
+        self.assertIsNone(dev._auto_gain)
+        self.assertFalse([c for c in cdll.calls if c[0] == "gain"])
+        dev.set_center_freq(97_100_000)             # AM to FM on the same stream (Monitor)
+        self.assertIsNotNone(dev._auto_gain)
+        dev.set_center_freq(1_000_000)
+        self.assertIsNone(dev._auto_gain)
+        self.assertEqual([c for c in cdll.calls if c[0] == "gain_mode"][-1], ("gain_mode", 0))
+
+    def _v3(self, overload_at=220, hz=97_100_000):
+        return self._open(radio=self.V3Radio(overload_at), tuner=5, hz=hz)
+
+    def test_v3_backs_off_when_the_tuner_overloads_without_clipping(self):
+        dev, _cdll, radio = self._v3(overload_at=80)
+        self._stream(dev)
+        self.assertLess(self._settled(dev, quiet_s=0.8), 197)
+        self.assertLess(rs.u8_peak(radio.block_u8(16_384))[0], 0.45, "the ADC was never the limit")
+
+    def test_v3_keeps_adding_gain_where_signals_are_weak(self):
+        dev, _cdll, _radio = self._v3(overload_at=600)
+        self._stream(dev)
+        self.assertGreater(self._settled(dev, quiet_s=0.8), 197)
+
+    def test_contrast_drops_when_only_the_noise_rises(self):
+        rng = np.random.default_rng(2)
+        tone = np.exp(2j * np.pi * 0.13 * np.arange(65_536))
+        noise = rng.normal(size=65_536) + 1j * rng.normal(size=65_536)
+        good = rs.band_contrast_db((tone + 0.01 * noise).astype(np.complex64))
+        bad = rs.band_contrast_db((tone + 0.1 * noise).astype(np.complex64))
+        self.assertAlmostEqual(good - bad, 20, delta=1.5)
+        self.assertEqual(rs.band_contrast_db(np.empty(0, np.complex64)), 0.0)
+
+    def test_v3_manual_gain_survives_the_driver_resetting_the_tuner(self):
+        dev, cdll, _radio = self._open(radio=self.V3Radio(220), tuner=5, hz=1_000_000)
+        dev.set_gain(False, 14.4)               # as in Monitor and scans: before tuning
+        cdll.calls.clear()
+        dev.set_center_freq(97_100_000)
+        self.assertEqual([c for c in cdll.calls if c[0].startswith("gain")],
+                         [("gain_mode", "reset"), ("gain_mode", 1), ("gain", 144)])
+        cdll.calls.clear()
+        dev.set_center_freq(98_500_000)         # no switch: nothing to put back
+        self.assertFalse([c for c in cdll.calls if c[0].startswith("gain")])
+
+    def test_v3_uses_the_digital_agc_on_am_only(self):
+        dev, cdll, _radio = self._v3(hz=1_000_000)
+        self.assertEqual([c for c in cdll.calls if c[0] == "agc"][-1], ("agc", 1))
+        self.assertIn("direct sampling", dev.gain_note_at(1_000_000))
+        self.assertEqual(dev.gain_note_at(97_100_000), "")
+        dev.set_center_freq(97_100_000)
+        self.assertEqual([c for c in cdll.calls if c[0] == "agc"][-1], ("agc", 0))
+        v4, v4_cdll, _ = self._open(hz=1_000_000)
+        self.assertEqual(v4.gain_note_at(1_000_000), "")
+        self.assertNotIn(("agc", 1), v4_cdll.calls)
+
+    def test_scan_fits_auto_gain_and_leaves_manual_alone(self):
+        dev, _cdll, _radio = self._open(full_at=200)
+        dev.fit_gain()
+        self.assertLess(dev._auto_gain, 200)
+        dev.set_gain(False, 40.2)
+        dev.fit_gain()
+        self.assertIsNone(dev._auto_gain)
+        v3, _, _ = self._v3(overload_at=220)
+        v3.fit_gain()
+        first = v3._auto_gain
+        v3.set_center_freq(100_000_000)
+        v3.fit_gain()
+        self.assertEqual(v3._auto_gain, first, "one gain for the whole scan")
+
+    def test_scan_gain_menu_reaches_the_radio(self):
+        from modules import scanner
+        from modules.scan_view import GAIN_CHOICES
+        from tests.fakes import FakeLibrary
+        for label, data in GAIN_CHOICES:
+            lib = FakeLibrary()
+            src = scanner.RtlScanSource(lambda lib=lib: lib)
+            src.open(data)
+            expected = (True, 0.0) if label == "Auto" else (False, float(label.split()[0]))
+            self.assertEqual(lib.device.gains, [expected], label)
+        self.assertEqual(scanner.gain_args((True, 0.0)), (True, 0.0))
+        self.assertEqual(scanner.gain_args((False, 20.7)), (False, 20.7))
+
+    def test_am_tab_turns_gain_off_when_it_does_nothing(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        self.app = QApplication.instance() or QApplication([])
+        from modules.am_tab import AmRadioTab
+        from rf_router import parse_address
+        tab = AmRadioTab(parse_address("rf.am.1000"), auto_start=False)
+        note = self._v3(hz=1_000_000)[0].gain_note_at(1_000_000)
+        tab._show_gain_note(note)
+        self.assertFalse(tab.gain_control.isEnabled())
+        self.assertFalse(tab.optimize_button.isEnabled())
+        self.assertEqual(tab.optimize_button.toolTip(), note)
+        tab._worker = mock.Mock()
+        self.assertEqual(tab.start_gain_optimizer(), note)
+        tab._worker.start_gain_sweep.assert_not_called()
+        tab._worker = None
+        tab._show_gain_note("")
+        self.assertTrue(tab.gain_control.isEnabled())
+        self.assertTrue(tab.optimize_button.isEnabled())
+        tab.deleteLater()
+
+    def test_one_off_reads_keep_the_tuner_agc(self):
+        dev, cdll, _radio = self._open()
+        dev.read_iq(16_384)                         # one-off read: a scan
+        self.assertEqual([c for c in cdll.calls if c[0] in ("gain", "gain_mode")], [("gain_mode", 0)])
+
+    def test_manual_gain_is_left_alone(self):
+        dev, cdll, _radio = self._open(full_at=200)
+        self._stream(dev)
+        self._settled(dev)
+        self.assertEqual(dev.set_gain(False, 40.0), 40.2)
+        cdll.calls.clear()
+        time.sleep(0.3)
+        self.assertFalse([c for c in cdll.calls if c[0] == "gain"], "it clips, but that's the user's choice")
+        self.assertIsNone(dev.set_gain(True))
+        self.assertLess(self._settled(dev), 200)
+
+
 class WorkerIntegrationTests(unittest.TestCase):
     def test_rtlsdr_worker_streams_from_fake_hackrf_and_reports_caps(self):
         from PySide6.QtWidgets import QApplication
