@@ -69,6 +69,7 @@ Test version. FT8 receive only: there is no transmit code in this build. FT8 rec
 * **Map:** stations that sent a 4-character grid square are plotted at the centre of that square. Distances are approximate, in miles with km in brackets.
 * **Log:** decodes are saved to a local log only if you tick "Save decodes to a log".
 * **Decoder:** based on ft8_lib by Karlis Goba (MIT licence), included in `third_party/ft8_lib `with its licence. The Windows library is `modules/ft8/ebft8.dll`.
+* **Contributor:** Thanks to [plyky](https://github.com/plyky) for [PR #2](https://github.com/matthew-c-devall/ether-browser-sdr/pull/2), which fixes SDRplay RSP1A streaming and gain, Airspy and Airspy HF+ audio, gain and stereo reception, and resampling, and makes error messages name the correct radio when a stream stops.
 
 ## v3.10.0
 
