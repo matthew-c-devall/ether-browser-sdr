@@ -21,13 +21,12 @@ class Ft8PackagingTests(unittest.TestCase):
     def test_installer_installs_ft8_decoder_where_the_app_loads_it(self):
         iss = (ROOT / "installer" / "ether-browser.iss").read_text(encoding="utf-8")
         self.assertIn(
-            'Source: "..\\modules\\ft8\\ebft8.dll"; DestDir: "{app}\\_internal\\modules\\ft8"',
+            'Source: "..\\dist\\EtherBrowser\\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion',
             iss,
         )
-        self.assertIn(
-            'Source: "..\\third_party\\ft8_lib\\LICENSE"; DestDir: "{app}\\_internal\\third_party\\ft8_lib"',
-            iss,
-        )
+        spec = (ROOT / "ether_browser.spec").read_text(encoding="utf-8")
+        self.assertIn('("modules/ft8/ebft8.dll", "modules/ft8")', spec)
+        self.assertIn('("third_party/ft8_lib/LICENSE", "third_party/ft8_lib")', spec)
 
     def test_frozen_loader_looks_in_meipass_modules_ft8(self):
         src = (ROOT / "modules" / "ft8_decode.py").read_text(encoding="utf-8")
