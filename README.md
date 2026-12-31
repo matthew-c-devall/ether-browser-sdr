@@ -61,7 +61,7 @@ Anything that doesn't start with `rf.` is treated as a website
 
 ## v3.11.0
 
-Test version. FT8 receive only: there is no transmit code in this build. FT8 receive has not been tested on real signals in the app yet.
+FT8 receive only: there is no transmit code in this build. FT8 receive has not been tested on real signals in the app yet.
 
 * **FT8 receive:** `rf.ft8.<MHz> `opens an FT8 receive tab, for example `rf.ft8.14.074`. It receives USB at the dial frequency. Band buttons: 160 m 1.840, 80 m 3.573, 60 m 5.357, 40 m 7.074, 30 m 10.136, 20 m 14.074, 17 m 18.100, 15 m 21.074, 12 m 24.915, 10 m 28.074 and 6 m 50.313 MHz. The SSB tab has an FT8 button that opens the nearest FT8 dial.
 * **Decoding:** each 15-second UTC slot is decoded in the background, so listening audio and the window keep running. The decoder audio is taken before the listening audio settings, so volume, filters and noise reduction do not change decoding.
@@ -71,27 +71,7 @@ Test version. FT8 receive only: there is no transmit code in this build. FT8 rec
 * **Decoder:** based on ft8_lib by Karlis Goba (MIT licence), included in `third_party/ft8_lib `with its licence. The Windows library is `modules/ft8/ebft8.dll`.
 * **Contributor:** Thanks to [plyky](https://github.com/plyky) for [PR #2](https://github.com/matthew-c-devall/ether-browser-sdr/pull/2), which fixes SDRplay RSP1A streaming and gain, Airspy and Airspy HF+ audio, gain and stereo reception, and resampling, and makes error messages name the correct radio when a stream stops.
 
-## v3.10.0
-
-Test version. Shortwave SSB has not been tested on real signals yet.
-
-* **Shortwave SSB (receive-only):** `rf.ssb.<MHz>` opens a single-sideband tab for
-  1.8 to 30 MHz, for example `rf.ssb.14.250`. It uses the same USB and LSB
-  demodulators as the AM tab. Outside 1.8 to 30 MHz it shows the supported range.
-  The Airspy R2 / Mini cannot tune below 24 MHz, and the tab says so.
-* **Fine tuning:** 10 Hz steps end to end. Step choices are 10 Hz, 100 Hz, 1 kHz and
-  5 kHz, with the mouse wheel, arrow keys and click-to-tune on the waterfall.
-  Small moves shift the signal in software, so the dongle is not retuned each time.
-* **Ham band buttons:** 160, 80, 60, 40, 20, 17, 15, 12 and 10 m. Each goes to a US
-  voice frequency and picks the sideband: LSB on 160, 80 and 40 m, USB on 60 m and
-  on 20 m and up. Typing a frequency in or near a band picks the same sideband.
-  The USB / LSB switch overrides it. 30 m is left out because it has no voice.
-* **SSB sound:** 2.7 kHz voice filter (1.8, 2.1, 2.4, 2.7 or 3.0 kHz), low cut at
-  250 Hz, and a speech automatic gain that attacks fast, holds through short pauses
-  and decays slowly. Controls that need a carrier (SAM, Anti-Fade) are hidden.
-* **Demo mode:** with no radio, a simulated SSB signal is shown and labelled as simulated.
-
-## Unreleased
+**SDR fixes contributed by plyky (PR #2):**
 
 * **SDRplay RSP1A works (tried on a real RSP1A, Windows 11, API v3.15):** audio no longer
   cuts out about once a second, and the spectrum and SNR work. The SDRplay API hands over
@@ -119,6 +99,27 @@ Test version. Shortwave SSB has not been tested on real signals yet.
   Gain waits for the radio to settle; before, it could pick the worst setting.
 * **Unplug errors name the right radio:** unplugging an Airspy, for example, no longer says
   "RTL-SDR stopped streaming".
+
+
+## v3.10.0
+
+Shortwave SSB has not been tested on real signals yet.
+
+* **Shortwave SSB (receive-only):** `rf.ssb.<MHz>` opens a single-sideband tab for
+  1.8 to 30 MHz, for example `rf.ssb.14.250`. It uses the same USB and LSB
+  demodulators as the AM tab. Outside 1.8 to 30 MHz it shows the supported range.
+  The Airspy R2 / Mini cannot tune below 24 MHz, and the tab says so.
+* **Fine tuning:** 10 Hz steps end to end. Step choices are 10 Hz, 100 Hz, 1 kHz and
+  5 kHz, with the mouse wheel, arrow keys and click-to-tune on the waterfall.
+  Small moves shift the signal in software, so the dongle is not retuned each time.
+* **Ham band buttons:** 160, 80, 60, 40, 20, 17, 15, 12 and 10 m. Each goes to a US
+  voice frequency and picks the sideband: LSB on 160, 80 and 40 m, USB on 60 m and
+  on 20 m and up. Typing a frequency in or near a band picks the same sideband.
+  The USB / LSB switch overrides it. 30 m is left out because it has no voice.
+* **SSB sound:** 2.7 kHz voice filter (1.8, 2.1, 2.4, 2.7 or 3.0 kHz), low cut at
+  250 Hz, and a speech automatic gain that attacks fast, holds through short pauses
+  and decays slowly. Controls that need a carrier (SAM, Anti-Fade) are hidden.
+* **Demo mode:** with no radio, a simulated SSB signal is shown and labelled as simulated.
 
 ## v3.9.0
 

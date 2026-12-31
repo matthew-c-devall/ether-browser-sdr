@@ -14,6 +14,9 @@ datas = [
     ("modules/assets", "modules/assets"),
     ("README.md", "."),
     ("LICENSE", "."),
+    # FT8 decoder (ft8_lib, MIT). The frozen app loads it from sys._MEIPASS/modules/ft8.
+    ("modules/ft8/ebft8.dll", "modules/ft8"),
+    ("third_party/ft8_lib/LICENSE", "third_party/ft8_lib"),
 ]
 
 a = Analysis(

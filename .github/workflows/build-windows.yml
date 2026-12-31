@@ -46,6 +46,10 @@ jobs:
           if (-not (Test-Path "dist\EtherBrowser\EtherBrowser.exe")) { throw "PyInstaller did not produce dist\EtherBrowser\EtherBrowser.exe" }
           $dll = Get-ChildItem -Path dist -Recurse -Include rtlsdr.dll,librtlsdr.dll -ErrorAction SilentlyContinue
           if ($dll) { throw "rtlsdr.dll must not be bundled" }
+          $ft8 = "dist\EtherBrowser\_internal\modules\ft8\ebft8.dll"
+          if (-not (Test-Path $ft8)) { throw "FT8 decoder $ft8 is missing from the build" }
+          if (-not (Test-Path "dist\EtherBrowser\_internal\third_party\ft8_lib\LICENSE")) { throw "ft8_lib LICENSE is missing from the build" }
+          "FT8 decoder bundled: $ft8"
 
       - name: Smoke test the built app (Simulated RF, offscreen)
         shell: pwsh
@@ -73,6 +77,37 @@ jobs:
           if (-not (Test-Path $setup)) { throw "Missing $setup" }
           Get-Item $setup | Select-Object Name, Length
 
+      - name: Check the installer contains the FT8 decoder
+        shell: pwsh
+        run: |
+          $setup = "installer\Output\EtherBrowser-Setup-${{ steps.version.outputs.version }}.exe"
+          $dest = "installer\extracted"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          choco install innounp -y --no-progress
+          $innounp = (Get-Command innounp -ErrorAction SilentlyContinue).Source
+          if (-not $innounp) {
+            $cand = Get-ChildItem -Path "C:\ProgramData\chocolatey","C:\tools" -Recurse -Filter innounp.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cand) { $innounp = $cand.FullName }
+          }
+          if (-not $innounp) { throw "innounp not found" }
+          & $innounp -x -d"$dest" -y $setup
+          if ($LASTEXITCODE -ne 0) { throw "innounp failed with $LASTEXITCODE" }
+          Write-Host "Installer contents matching ft8:"
+          Get-ChildItem -Path $dest -Recurse -File | Where-Object { $_.FullName -match 'ft8|ebft8' } | ForEach-Object { "$($_.FullName.Substring((Resolve-Path $dest).Path.Length+1)) $($_.Length)" }
+          $dll = Get-ChildItem -Path $dest -Recurse -Filter ebft8.dll -ErrorAction SilentlyContinue
+          if (-not $dll) { throw "ebft8.dll is not inside the installer" }
+          $dll | ForEach-Object { "FOUND $($_.FullName) $($_.Length) bytes" }
+          $lic = Get-ChildItem -Path $dest -Recurse -File | Where-Object { $_.FullName -match 'ft8_lib' -and $_.Name -eq 'LICENSE' }
+          if (-not $lic) { throw "ft8_lib LICENSE is not inside the installer" }
+          $lic | ForEach-Object { "FOUND $($_.FullName) $($_.Length) bytes" }
+          $src = Get-FileHash "modules\ft8\ebft8.dll" -Algorithm SHA256
+          $got = Get-FileHash $dll[0].FullName -Algorithm SHA256
+          "source ebft8.dll SHA256 $($src.Hash)"
+          "installer ebft8.dll SHA256 $($got.Hash)"
+          if ($src.Hash -ne $got.Hash) { throw "installer ebft8.dll does not match modules/ft8/ebft8.dll" }
+          $rel = $dll[0].FullName.Substring((Resolve-Path $dest).Path.Length+1) -replace '\\','/'
+          if ($rel -notmatch '_internal/modules/ft8/ebft8\.dll$') { throw "ebft8.dll is at unexpected path $rel" }
+
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
@@ -99,6 +134,9 @@ jobs:
             - Tune FM and AM by typing an address such as `rf.fm.97.9` or `rf.am.1090`.
             - Station Map and Hunt Mode match scan hits to FCC stations with distance and bearings.
             - Simulated RF (Demo) mode lets you explore without a dongle (no audio in demo mode).
+            - Shortwave SSB HF reception (receive-only, 1.8 to 30 MHz) with `rf.ssb.<MHz>`, for example `rf.ssb.14.250`.
+            - FT8 receive with `rf.ft8.<MHz>`, for example `rf.ft8.14.074`. Receive only; there is no transmit code.
+            - SDRplay RSP1A and Airspy / Airspy HF+ fixes contributed by plyky (PR #2).
 
             Homepage: https://discussionsnetwork.co/ether-browser.html
 

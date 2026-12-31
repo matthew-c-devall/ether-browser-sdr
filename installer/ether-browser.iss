@@ -53,6 +53,11 @@ Name: "startmenu"; Description: "Add to Start menu"; Flags: unchecked
 Source: "..\dist\EtherBrowser\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+; FT8 decoder and its MIT license. PyInstaller 6 puts bundled data in _internal, which is
+; sys._MEIPASS in the frozen app; modules/ft8_decode.py loads ebft8.dll from
+; sys._MEIPASS\modules\ft8. Listed explicitly so the installer always carries them.
+Source: "..\modules\ft8\ebft8.dll"; DestDir: "{app}\_internal\modules\ft8"; Flags: ignoreversion
+Source: "..\third_party\ft8_lib\LICENSE"; DestDir: "{app}\_internal\third_party\ft8_lib"; Flags: ignoreversion
 
 [Dirs]
 ; Where the user places the RTL-SDR Blog rtlsdr.dll for live reception.
